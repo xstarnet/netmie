@@ -1,7 +1,6 @@
 package cmd
 
 import (
-	_ "embed"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -13,12 +12,6 @@ import (
 	"github.com/netbirdio/netbird/client/proto"
 	"github.com/netbirdio/netbird/util/crypt"
 )
-
-//go:embed encryption_key.txt
-// encryption_key.txt contains the base64-encoded AES-256 encryption key.
-// This file is NOT committed to git (see .gitignore).
-// To set up: copy encryption_key.txt.example to encryption_key.txt and update with your key.
-var encryptionKey string
 
 var (
 	vconfigHost string
@@ -136,13 +129,11 @@ func downloadConfig(url string) ([]byte, error) {
 
 // decryptConfig decrypts AES-256-GCM encrypted config with embedded key
 func decryptConfig(encryptedData []byte) ([]byte, error) {
-	// Create cipher with embedded key
-	cipher, err := crypt.NewFieldEncrypt(encryptionKey)
+	cipher, err := crypt.NewFieldEncrypt(crypt.GetEmbeddedKey())
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize cipher: %w", err)
 	}
 
-	// Encrypted data is base64-encoded, decode it first
 	encryptedB64 := string(encryptedData)
 	decrypted, err := cipher.Decrypt(encryptedB64)
 	if err != nil {
