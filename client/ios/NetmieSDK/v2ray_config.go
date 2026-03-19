@@ -7,13 +7,33 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+
+	"github.com/netbirdio/netbird/util/crypt"
 )
 
-// SetV2RayConfig sets the V2Ray configuration
-func (c *Client) SetV2RayConfig(configJSON string) error {
+// SetV2RayConfig decrypts and sets the V2Ray configuration.
+// encryptedConfig is a base64-encoded AES-256-GCM encrypted string.
+// The decrypted JSON is written to the v2ray config file.
+func (c *Client) SetV2RayConfig(encryptedConfig string) error {
+	key := crypt.GetEmbeddedKey()
+	if key == "" {
+		return fmt.Errorf("encryption key is empty")
+	}
+
+	cipher, err := crypt.NewFieldEncrypt(key)
+	if err != nil {
+		return fmt.Errorf("failed to initialize cipher: %w", err)
+	}
+
+	decrypted, err := cipher.Decrypt(encryptedConfig)
+	if err != nil {
+		return fmt.Errorf("failed to decrypt config: %w", err)
+	}
+
+	// Validate JSON
 	var config map[string]interface{}
-	if err := json.Unmarshal([]byte(configJSON), &config); err != nil {
-		return fmt.Errorf("invalid JSON config: %w", err)
+	if err := json.Unmarshal([]byte(decrypted), &config); err != nil {
+		return fmt.Errorf("invalid decrypted JSON: %w", err)
 	}
 
 	configPath := c.getV2RayConfigPath()
@@ -22,7 +42,7 @@ func (c *Client) SetV2RayConfig(configJSON string) error {
 		return fmt.Errorf("failed to create config directory: %w", err)
 	}
 
-	if err := os.WriteFile(configPath, []byte(configJSON), 0600); err != nil {
+	if err := os.WriteFile(configPath, []byte(decrypted), 0600); err != nil {
 		return fmt.Errorf("failed to write config file: %w", err)
 	}
 
