@@ -1,12 +1,14 @@
 package crypt
 
 import (
+	_ "embed"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
 	"encoding/base64"
 	"fmt"
 	"io"
+	"strings"
 )
 
 // FieldEncrypt provides AES-GCM encryption for sensitive fields.
@@ -93,4 +95,12 @@ func GenerateKey() (string, error) {
 		return "", fmt.Errorf("generate key: %w", err)
 	}
 	return base64.StdEncoding.EncodeToString(key), nil
+}
+
+//go:embed encryption_key.txt
+var embeddedKey string
+
+// GetEmbeddedKey returns the embedded encryption key, trimmed of whitespace.
+func GetEmbeddedKey() string {
+	return strings.TrimSpace(embeddedKey)
 }
