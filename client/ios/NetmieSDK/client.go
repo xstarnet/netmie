@@ -595,6 +595,30 @@ func (c *Client) ConnectV2Ray(configPath string) error {
 	return c.connectV2RayInternal()
 }
 
+// ConnectV2RayAuto starts V2Ray using the config path set by SetV2RayConfig.
+func (c *Client) ConnectV2RayAuto() error {
+	c.connectionMutex.Lock()
+	defer c.connectionMutex.Unlock()
+
+	if c.v2rayConfigPath == "" {
+		return fmt.Errorf("V2Ray config path not set, call SetV2RayConfig first")
+	}
+
+	if c.currentConnection == internal.ConnectionTypeV2Ray {
+		log.Info("V2Ray is already connected")
+		return nil
+	}
+
+	if c.currentConnection == internal.ConnectionTypeNetBird {
+		log.Info("Disconnecting NetBird before connecting V2Ray")
+		if err := c.disconnectNetBirdInternal(); err != nil {
+			return fmt.Errorf("failed to disconnect NetBird: %w", err)
+		}
+	}
+
+	return c.connectV2RayInternal()
+}
+
 // Disconnect disconnects the current active connection
 func (c *Client) Disconnect() error {
 	c.connectionMutex.Lock()
