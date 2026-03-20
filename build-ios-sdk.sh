@@ -29,7 +29,7 @@ GOMOBILE_VERSION="v0.0.0-20251113184115-a159579294ab"
 OUTPUT_NAME="NetmieSDK.xcframework"
 BUNDLE_ID="io.netmie.framework"
 VERSION="0.1.0"
-PACKAGE_PATH="./client/ios/NetBirdSDK"
+PACKAGE_PATH="./client/ios/NetmieSDK"
 
 # Check if Go is installed
 if ! command -v go &> /dev/null; then
