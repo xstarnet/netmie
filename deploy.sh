@@ -1,11 +1,13 @@
 #!/bin/bash
 
 # 部署脚本：压缩 dist 目录，同步到远端，并将每个文件单独压缩存储
-# 用法: ./deploy.sh [选项] [远端主机] [远端路径]
-# 示例: ./deploy.sh user@example.com /var/www/app
+# 用法: ./deploy.sh [选项] <远端主机> [远端路径]
+# 示例: ./deploy.sh user@example.com
+#        ./deploy.sh user@example.com /custom/path
 #
+# 远端路径默认为 /var/www/netmie/release
 # 远端最终结构：每个原文件都会被压缩为 .gz 格式
-# 例如：dist/js/app.js -> /var/www/app/js/app.js.gz
+# 例如：dist/js/app.js -> /var/www/netmie/release/js/app.js.gz
 
 set -e
 
@@ -41,7 +43,7 @@ show_help() {
     cat << EOF
 部署脚本
 
-用法: $0 [选项] [远端主机] [远端路径]
+用法: $0 [选项] <远端主机> [远端路径]
 
 选项:
     -i, --install-only     只部署 install.sh，不部署 dist 目录
@@ -51,16 +53,20 @@ show_help() {
     DIST_DIR               要压缩的目录 (默认: ./dist)
     ARCHIVE_NAME           压缩包名称 (默认: dist.tar.gz)
     SSH_PORT               SSH 端口 (默认: 22)
+    REMOTE_PATH            远端路径 (默认: /var/www/netmie/release)
 
 示例:
-    # 完整部署（dist + install.sh）
-    $0 user@example.com /var/www/app
+    # 完整部署（dist + install.sh），使用默认远端路径
+    $0 user@example.com
+
+    # 完整部署，指定远端路径
+    $0 user@example.com /custom/path
 
     # 只部署 install.sh
-    $0 -i user@example.com /var/www/app
+    $0 -i user@example.com
 
-    # 只部署 install.sh（使用环境变量）
-    DEPLOY_MODE=install-only $0 user@example.com /var/www/app
+    # 使用环境变量
+    DEPLOY_MODE=install-only $0 user@example.com
 EOF
 }
 
@@ -97,9 +103,12 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+# 远端路径默认值
+REMOTE_PATH="${REMOTE_PATH:-/var/www/netmie/release}"
+
 # 检查参数
-if [ -z "$REMOTE_HOST" ] || [ -z "$REMOTE_PATH" ]; then
-    error "缺少必要参数"
+if [ -z "$REMOTE_HOST" ]; then
+    error "缺少必要参数: 远端主机"
     show_help
     exit 1
 fi
