@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"sync"
@@ -1890,6 +1891,15 @@ func (s *Server) VConfig(ctx context.Context, req *proto.VConfigRequest) (*proto
 
 	// Write config to daemon's config location
 	targetPath := v2ray.DefaultConfigPath()
+
+	// Create config directory if it doesn't exist
+	if err := os.MkdirAll(filepath.Dir(targetPath), 0755); err != nil {
+		return &proto.VConfigResponse{
+			Success: false,
+			Message: fmt.Sprintf("failed to create config directory: %v", err),
+		}, nil
+	}
+
 	if err := os.WriteFile(targetPath, configData, 0644); err != nil {
 		return &proto.VConfigResponse{
 			Success: false,

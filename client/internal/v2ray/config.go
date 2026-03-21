@@ -61,6 +61,7 @@ type DNS struct {
 type ConfigManager struct {
 	mu         sync.RWMutex
 	config     *Config
+	rawJSON    []byte // raw JSON bytes preserved for xray-core (avoids field loss)
 	configPath string
 	version    string
 }
@@ -88,6 +89,7 @@ func (cm *ConfigManager) Load() error {
 	}
 
 	cm.config = &config
+	cm.rawJSON = data
 	log.Infof("V2Ray config loaded from %s", cm.configPath)
 	return nil
 }
@@ -144,6 +146,13 @@ func (cm *ConfigManager) SetVersion(version string) {
 	cm.mu.Lock()
 	defer cm.mu.Unlock()
 	cm.version = version
+}
+
+// GetRawJSON returns the raw JSON bytes (preserves all fields for xray-core)
+func (cm *ConfigManager) GetRawJSON() []byte {
+	cm.mu.RLock()
+	defer cm.mu.RUnlock()
+	return cm.rawJSON
 }
 
 // DefaultConfigPath returns the default configuration file path

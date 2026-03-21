@@ -3,29 +3,27 @@ package v2ray
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"sync"
 
 	log "github.com/sirupsen/logrus"
-	"github.com/v2fly/v2ray-core/v5"
-	_ "github.com/v2fly/v2ray-core/v5/main/distro/all"
+	"github.com/xtls/xray-core/core"
 )
 
 // XrayWrapper wraps v2ray-core functionality
 type XrayWrapper struct {
-	mu       sync.RWMutex
-	config   *Config
-	instance *core.Instance
-	running  bool
-	ctx      context.Context
-	cancel   context.CancelFunc
+	mu        sync.RWMutex
+	rawJSON   []byte // raw JSON config passed directly to xray-core
+	instance  *core.Instance
+	running   bool
+	ctx       context.Context
+	cancel    context.CancelFunc
 }
 
-// NewXrayWrapper creates a new v2ray wrapper
-func NewXrayWrapper(config *Config) *XrayWrapper {
+// NewXrayWrapper creates a new v2ray wrapper from raw JSON config bytes
+func NewXrayWrapper(rawJSON []byte) *XrayWrapper {
 	return &XrayWrapper{
-		config:  config,
+		rawJSON: rawJSON,
 		running: false,
 	}
 }
@@ -41,18 +39,11 @@ func (xw *XrayWrapper) Start(ctx context.Context) error {
 
 	log.Info("Starting v2ray-core...")
 
-	// Convert our config to JSON bytes
-	configBytes, err := json.Marshal(xw.config)
-	if err != nil {
-		return fmt.Errorf("failed to marshal config: %w", err)
-	}
-
 	// Debug: print the actual config being sent to v2ray
-	log.Debugf("V2Ray config JSON: %s", string(configBytes))
+	log.Debugf("V2Ray config JSON: %s", string(xw.rawJSON))
 
-	// Create v2ray instance from JSON config
-	// LoadConfig accepts io.Reader
-	reader := bytes.NewReader(configBytes)
+	// Create v2ray instance from raw JSON config (preserves all fields)
+	reader := bytes.NewReader(xw.rawJSON)
 	v2rayConfig, err := core.LoadConfig("json", reader)
 	if err != nil {
 		return fmt.Errorf("failed to load v2ray config: %w", err)
@@ -69,6 +60,7 @@ func (xw *XrayWrapper) Start(ctx context.Context) error {
 
 	// Start v2ray instance
 	if err := instance.Start(); err != nil {
+		_ = instance.Close()
 		return fmt.Errorf("failed to start v2ray: %w", err)
 	}
 

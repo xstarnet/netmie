@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -85,6 +86,9 @@ type Client struct {
 	currentConnection internal.ConnectionType
 	v2rayEngine       *v2ray.Engine
 	v2rayConfigPath   string
+
+	// Subscription cache (for node selection after FetchV2RaySubscription)
+	subscriptionItems []*v2ray.ProfileItem
 }
 
 // NewClient instantiate a new Client
@@ -692,11 +696,16 @@ func (c *Client) connectV2RayInternal() error {
 		return fmt.Errorf("V2Ray config file not found: %s", c.v2rayConfigPath)
 	}
 
-	c.v2rayEngine = v2ray.NewEngineWithMode(c.v2rayConfigPath, v2ray.ModeProxy)
+	// Use the config file's directory for geo data (iOS container-friendly)
+	geoDataDir := filepath.Dir(c.v2rayConfigPath)
+	c.v2rayEngine = v2ray.NewEngineWithGeoDir(c.v2rayConfigPath, v2ray.ModeProxy, geoDataDir)
 
 	ctx := context.Background()
 	if err := c.v2rayEngine.Start(ctx); err != nil {
+		// Attempt cleanup in case engine partially started
+		_ = c.v2rayEngine.Stop()
 		c.v2rayEngine = nil
+		c.currentConnection = internal.ConnectionTypeNone
 		return fmt.Errorf("failed to start V2Ray: %w", err)
 	}
 
@@ -707,14 +716,16 @@ func (c *Client) connectV2RayInternal() error {
 
 // disconnectV2RayInternal disconnects V2Ray (internal, no lock)
 func (c *Client) disconnectV2RayInternal() error {
+	var stopErr error
 	if c.v2rayEngine != nil {
 		if err := c.v2rayEngine.Stop(); err != nil {
 			log.Warnf("Error stopping V2Ray: %v", err)
+			stopErr = err
 		}
 		c.v2rayEngine = nil
 	}
 
 	c.currentConnection = internal.ConnectionTypeNone
 	log.Info("V2Ray disconnected")
-	return nil
+	return stopErr
 }

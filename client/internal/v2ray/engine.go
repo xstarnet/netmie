@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"os"
 	"sync"
+	"time"
 
 	log "github.com/sirupsen/logrus"
 )
@@ -53,6 +55,7 @@ type Engine struct {
 	tunManager    *TunManager
 	routeManager  *RouteManager
 	xrayWrapper   *XrayWrapper
+	geoDataDir    string // directory for geoip.dat/geosite.dat (empty = default)
 	ctx           context.Context
 	cancel        context.CancelFunc
 }
@@ -75,6 +78,17 @@ func NewEngineWithMode(configPath string, mode EngineMode) *Engine {
 	}
 }
 
+// NewEngineWithGeoDir creates a new V2Ray engine with a custom geo data directory.
+// This is useful on iOS where files must be stored in a specific container.
+func NewEngineWithGeoDir(configPath string, mode EngineMode, geoDataDir string) *Engine {
+	return &Engine{
+		status:        StatusStopped,
+		mode:          mode,
+		configManager: NewConfigManager(configPath),
+		geoDataDir:    geoDataDir,
+	}
+}
+
 // Start starts the V2Ray engine
 func (e *Engine) Start(ctx context.Context) error {
 	e.mu.Lock()
@@ -89,6 +103,17 @@ func (e *Engine) Start(ctx context.Context) error {
 
 	// Create context
 	e.ctx, e.cancel = context.WithCancel(ctx)
+
+	// Check geo data availability (do NOT download here — no network yet)
+	geoManager := NewGeoDataManager(GeoDataConfig{DataDir: e.geoDataDir})
+	geoAvailable := geoManager.IsAvailable()
+	if geoAvailable {
+		// Tell xray-core where to find geoip.dat and geosite.dat
+		os.Setenv("XRAY_LOCATION_ASSET", geoManager.GetDataDir())
+		log.Info("Geo data available, routing rules will use geoip/geosite")
+	} else {
+		log.Info("Geo data not available, will start without geo routing rules")
+	}
 
 	// Load configuration
 	if err := e.configManager.Load(); err != nil {
@@ -125,8 +150,19 @@ func (e *Engine) Start(ctx context.Context) error {
 		}
 	}
 
-	// Start xray-core
-	e.xrayWrapper = NewXrayWrapper(e.configManager.Get())
+	// If geo data is not available, strip geo-dependent routing rules to avoid xray-core errors
+	rawJSON := e.configManager.GetRawJSON()
+	if !geoAvailable {
+		stripped, err := StripGeoRoutingRules(rawJSON)
+		if err != nil {
+			log.Warnf("Failed to strip geo routing rules: %v", err)
+		} else {
+			rawJSON = stripped
+		}
+	}
+
+	// Start xray-core with raw JSON (preserves all config fields like realitySettings, grpcSettings, etc.)
+	e.xrayWrapper = NewXrayWrapper(rawJSON)
 	if err := e.xrayWrapper.Start(e.ctx); err != nil {
 		if e.mode == ModeTUN {
 			_ = e.routeManager.Cleanup()
@@ -138,6 +174,12 @@ func (e *Engine) Start(ctx context.Context) error {
 
 	e.status = StatusRunning
 	log.Infof("V2Ray engine started successfully in %s mode", e.getModeString())
+
+	// After successful start, download geo data in background via the proxy
+	if !geoAvailable || geoManager.NeedsUpdate() {
+		go e.downloadGeoViaProxy(geoManager)
+	}
+
 	return nil
 }
 
@@ -179,11 +221,13 @@ func (e *Engine) Stop() error {
 	defer e.mu.Unlock()
 
 	if e.status != StatusRunning {
-		return fmt.Errorf("engine is not running")
+		return nil
 	}
 
 	e.status = StatusStopping
 	log.Info("Stopping V2Ray engine...")
+
+	var errs []error
 
 	// Cancel context
 	if e.cancel != nil {
@@ -194,28 +238,33 @@ func (e *Engine) Stop() error {
 	if e.xrayWrapper != nil {
 		if err := e.xrayWrapper.Stop(); err != nil {
 			log.Warnf("Failed to stop xray-core: %v", err)
+			errs = append(errs, fmt.Errorf("xray stop: %w", err))
 		}
 	}
 
 	// Cleanup routes and TUN only in TUN mode
 	if e.mode == ModeTUN {
-		// Cleanup routes
 		if e.routeManager != nil {
 			if err := e.routeManager.Cleanup(); err != nil {
 				log.Warnf("Failed to cleanup routes: %v", err)
+				errs = append(errs, fmt.Errorf("route cleanup: %w", err))
 			}
 		}
 
-		// Destroy TUN interface
 		if e.tunManager != nil {
 			if err := e.tunManager.Destroy(); err != nil {
 				log.Warnf("Failed to destroy TUN interface: %v", err)
+				errs = append(errs, fmt.Errorf("tun destroy: %w", err))
 			}
 		}
 	}
 
 	e.status = StatusStopped
 	log.Info("V2Ray engine stopped")
+
+	if len(errs) > 0 {
+		return fmt.Errorf("engine stop errors: %v", errs)
+	}
 	return nil
 }
 
@@ -245,4 +294,40 @@ func (e *Engine) GetStatusInfo() map[string]interface{} {
 	}
 
 	return info
+}
+
+// downloadGeoViaProxy downloads geo data using the running local proxy.
+func (e *Engine) downloadGeoViaProxy(geoManager *GeoDataManager) {
+	// Wait a moment for the proxy to fully initialize
+	select {
+	case <-time.After(3 * time.Second):
+	case <-e.ctx.Done():
+		return
+	}
+
+	// Find the HTTP proxy port from config
+	proxyAddr := ""
+	config := e.configManager.Get()
+	if config != nil {
+		for _, inbound := range config.Inbounds {
+			if inbound.Protocol == "http" || inbound.Protocol == "socks" {
+				listen := inbound.Listen
+				if listen == "" {
+					listen = "127.0.0.1"
+				}
+				proxyAddr = fmt.Sprintf("http://%s:%d", listen, inbound.Port)
+				break
+			}
+		}
+	}
+	if proxyAddr == "" {
+		proxyAddr = "http://127.0.0.1:10808"
+	}
+
+	log.Infof("Downloading geo data via proxy %s ...", proxyAddr)
+	if err := geoManager.DownloadViaProxy(proxyAddr); err != nil {
+		log.Warnf("Background geo data download failed: %v (will retry next time)", err)
+	} else {
+		log.Info("Geo data downloaded successfully, will be used on next connection")
+	}
 }

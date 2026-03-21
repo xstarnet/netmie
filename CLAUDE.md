@@ -1,235 +1,243 @@
 # CLAUDE.md
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+本文件为 Claude Code (claude.ai/code) 在本仓库中工作时提供指导。
 
-## Project Overview
+## 语言
 
-Netmie is a P2P VPN solution based on NetBird with integrated V2Ray proxy functionality. It allows users to:
-- Connect to NetBird P2P VPN networks (WireGuard-based)
-- Run V2Ray proxy locally (SOCKS5/HTTP endpoints)
-- Manage both services through a unified CLI and daemon
+与用户交流时使用**中文**。代码、变量名、注释保持英文。
 
-The project is written in Go and uses gRPC for CLI-to-daemon communication.
+## 项目概述
 
-## Build & Development Commands
+Netmie 是基于 NetBird 的 P2P VPN 方案，集成了 V2Ray (xray-core) 代理功能。主要功能：
+- 连接 NetBird P2P VPN 网络（基于 WireGuard）
+- 本地运行 V2Ray 代理（HTTP 端点）
+- 通过统一的 CLI 和守护进程管理两项服务
 
-### Building
+项目使用 Go 语言开发，CLI 与守护进程之间通过 gRPC 通信。
+
+## 构建与开发命令
+
+### 构建
 ```bash
-# Build the client binary
+# 构建客户端二进制
 go build -o ./netmie ./client
 
-# Install and restart daemon (development)
-# This script now automatically stops and removes existing service before reinstalling
+# 安装并重启守护进程（开发环境）
+# 此脚本会自动停止并移除现有服务后重新安装
 ./dev-install.sh
 ```
 
-### Testing
+### 测试
 ```bash
-# Run all tests
+# 运行所有测试
 go test ./...
 
-# Run tests for a specific package
+# 运行指定包的测试
 go test ./client/cmd/...
 
-# Run a single test
+# 运行单个测试
 go test -run TestName ./path/to/package
 ```
 
-### Linting
+### Lint
 ```bash
-# Lint only changed files (fast, for pre-push)
+# 仅 lint 修改过的文件（快速，用于 pre-push）
 make lint
 
-# Lint entire codebase (slow, matches CI)
+# Lint 整个代码库（较慢，与 CI 一致）
 make lint-all
 
-# Install linter locally
+# 本地安装 linter
 make lint-install
 
-# Setup git hooks for automatic pre-push linting
+# 设置 git hooks 以自动在 pre-push 时 lint
 make setup-hooks
 ```
 
-### Cleanup
+### 清理
 ```bash
-# Clean all processes and residual files
+# 清理所有进程和残留文件
 ./cleanup.sh
 ```
 
-## Architecture
+## 架构
 
-### High-Level Design
+### 顶层设计
 
-The system has three main components:
+系统包含三个主要组件：
 
-1. **CLI Client** (`client/cmd/`) - Command-line interface for user interaction
-2. **Daemon Server** (`client/server/`) - Background service managing both NetBird and V2Ray
-3. **V2Ray Engine** (`client/internal/v2ray/`) - V2Ray proxy management
+1. **CLI 客户端** (`client/cmd/`) - 用户交互的命令行界面
+2. **守护进程服务** (`client/server/`) - 管理 NetBird 和 V2Ray 的后台服务
+3. **V2Ray 引擎** (`client/internal/v2ray/`) - V2Ray 代理管理
 
-### Communication Flow
+### 通信流程
 
 ```
-CLI Commands (vup, vdown, vstatus, vconfig)
+CLI 命令 (vup, vdown, vstatus, vconfig)
     ↓
 gRPC over Unix Socket (/var/run/netbird.sock)
     ↓
-Daemon Server (runs as root)
+守护进程 (以 root 运行)
     ↓
-V2Ray Engine / NetBird Engine
+V2Ray 引擎 / NetBird 引擎
 ```
 
-### Key Modules
+### 核心模块
 
-**CLI Commands** (`client/cmd/`)
-- `vup.go` - Start V2Ray proxy
-- `vdown.go` - Stop V2Ray proxy
-- `vstatus.go` - Check V2Ray status
-- `vconfig.go` - Download and decrypt V2Ray configuration from HTTP endpoint
-- `up.go`, `down.go`, `status.go` - NetBird equivalents
-- `root.go` - Root command setup and gRPC connection utilities
+**CLI 命令** (`client/cmd/`)
+- `vup.go` - 启动 V2Ray 代理
+- `vdown.go` - 停止 V2Ray 代理
+- `vstatus.go` - 查看 V2Ray 状态
+- `vconfig.go` - 通过分享链接、订阅 URL 或加密 API 更新 V2Ray 配置
+- `geo_update.go` - 手动更新 geoip/geosite 数据
+- `up.go`, `down.go`, `status.go` - NetBird 对应命令
+- `root.go` - 根命令和 gRPC 连接工具
 
-**Daemon Server** (`client/server/server.go`)
-- Implements gRPC service methods including V2Ray RPC handlers
-- `VUp()` - Starts V2Ray engine
-- `VDown()` - Stops V2Ray engine
-- `VStatus()` - Returns V2Ray status and config version
-- `VConfig()` - Updates V2Ray configuration from file path
-- Manages both NetBird and V2Ray engines with separate mutexes
+**守护进程** (`client/server/server.go`)
+- 实现 gRPC 服务方法，包含 V2Ray RPC 处理器
+- `VUp()` - 启动 V2Ray 引擎
+- `VDown()` - 停止 V2Ray 引擎
+- `VStatus()` - 返回 V2Ray 状态和配置版本
+- `VConfig()` - 更新 V2Ray 配置
+- 使用独立的 mutex 管理 NetBird 和 V2Ray 引擎
 
-**V2Ray Engine** (`client/internal/v2ray/`)
-- `engine.go` - Core engine with lifecycle management (Start, Stop, GetStatus)
-- `config.go` - Configuration management (load, validate, update)
-- `xray_wrapper.go` - Wraps v2ray-core library
-- `router.go` - Route configuration
-- `tun.go`, `tun_linux.go`, `tun_darwin.go`, `tun_windows.go` - TUN interface support
-- `geoip.go`, `geosite.go` - Geo-based routing data
+**V2Ray 引擎** (`client/internal/v2ray/`)
+- `engine.go` - 核心引擎，生命周期管理 (Start, Stop, GetStatus)
+- `config.go` - 配置管理（加载、验证、更新）
+- `xray_wrapper.go` - 封装 xray-core 库，直接传入原始 JSON
+- `config_fix.go` - 修复常见 JSON 类型问题（如端口字符串转数字）
+- `shareurl.go` - 分享链接解析入口和 ProfileItem 定义
+- `shareurl_vless.go` / `shareurl_vmess.go` / `shareurl_trojan.go` / `shareurl_ss.go` - 各协议解析器
+- `shareurl_convert.go` - ProfileItem 转 xray-core JSON 配置
+- `subscription.go` - 订阅链接获取与解析
+- `geodata.go` - 统一的 GeoIP/GeoSite 数据管理
+- `router.go` - 路由配置
+- `tun.go`, `tun_linux.go`, `tun_darwin.go`, `tun_windows.go` - TUN 接口支持
 
-### gRPC Protocol
+**iOS SDK** (`client/ios/NetmieSDK/`)
+- `client.go` - iOS 客户端封装
+- `v2ray_config.go` - V2Ray 配置管理，支持分享链接、订阅和加密配置
 
-The daemon exposes a `DaemonService` with V2Ray-specific RPC methods:
-- `VUp(VUpRequest) -> VUpResponse` - Start V2Ray
-- `VDown(VDownRequest) -> VDownResponse` - Stop V2Ray
-- `VStatus(VStatusRequest) -> VStatusResponse` - Get status and config version
-- `VConfig(VConfigRequest) -> VConfigResponse` - Update configuration
+### gRPC 协议
 
-Protocol definitions are in `client/proto/daemon.proto`.
+守护进程暴露 `DaemonService`，包含 V2Ray 相关 RPC 方法：
+- `VUp(VUpRequest) -> VUpResponse` - 启动 V2Ray
+- `VDown(VDownRequest) -> VDownResponse` - 停止 V2Ray
+- `VStatus(VStatusRequest) -> VStatusResponse` - 获取状态和配置版本
+- `VConfig(VConfigRequest) -> VConfigResponse` - 更新配置
 
-## Configuration
+协议定义在 `client/proto/daemon.proto`。
 
-### V2Ray Configuration
-- Default path: `~/.netmie/v2ray-config.json` (user mode) or `/etc/netmie/v2ray-config.json` (daemon mode)
-- Format: Standard V2Ray JSON configuration
-- Supports inbounds (HTTP) and outbounds (VMess, VLESS, etc.)
-- Configuration is loaded by daemon and validated before starting
-- Daemon logs to `/var/log/netbird/client.log`
+## 配置
 
-### Daemon Socket
-- Unix socket path: `/var/run/netbird.sock`
-- Used for CLI-to-daemon communication
-- Requires root access for daemon
+### V2Ray 配置
+- 默认路径: `~/.netmie/v2ray-config.json`（用户模式）或 `/etc/netmie/v2ray-config.json`（守护进程模式）
+- 格式: 标准 xray-core JSON 配置
+- 支持入站 (HTTP) 和出站 (VMess, VLESS, Trojan, Shadowsocks)
+- 配置由守护进程加载并在启动前验证
+- 守护进程日志: `/var/log/netbird/client.log`
 
-## Important Implementation Details
+### 守护进程 Socket
+- Unix socket 路径: `/var/run/netbird.sock`
+- 用于 CLI 与守护进程通信
+- 守护进程需要 root 权限
 
-### V2Ray Lifecycle
-1. CLI sends `VUp` RPC to daemon
-2. Daemon acquires `v2rayMutex` lock
-3. Daemon loads config from `/etc/netmie/v2ray-config.json` (or `~/.netmie/v2ray-config.json` in user mode)
-4. Daemon creates and starts V2Ray engine
-5. Engine wraps v2ray-core and manages lifecycle
+## 重要实现细节
 
-### Configuration Updates
-- `VConfig` RPC accepts absolute file path to temporary config
-- Daemon reads and validates the configuration
-- Daemon writes validated config to `/etc/netmie/v2ray-config.json`
-- If V2Ray is running, it's restarted with new config
-- Config version is tracked for status reporting
+### V2Ray 生命周期
+1. CLI 发送 `VUp` RPC 到守护进程
+2. 守护进程获取 `v2rayMutex` 锁
+3. 守护进程从配置路径加载配置
+4. 检查 geo 数据是否可用，设置 `XRAY_LOCATION_ASSET` 环境变量
+5. 如果 geo 数据不可用，剥离 geo 相关路由规则以避免 xray-core 报错
+6. 使用原始 JSON 创建并启动 xray-core（保留所有字段如 realitySettings 等）
+7. 启动成功后，后台通过本地代理下载 geo 数据
 
-### Configuration Structure
-- Use `json.RawMessage` for `Settings`, `TLS`, `TCP`, `WS` fields in config structs
-- This preserves exact JSON structure when marshaling/unmarshaling
-- Prevents type conversion issues when passing config to v2ray-core
-- See `client/internal/v2ray/config.go` for struct definitions
+### 配置更新
+- `VConfig` RPC 接受临时配置文件的绝对路径
+- 守护进程读取并验证配置
+- 守护进程将验证后的配置写入 `/etc/netmie/v2ray-config.json`
+- 如果 V2Ray 正在运行，会用新配置重启
+- 配置版本用于状态上报
 
-### Error Handling
-- Daemon returns gRPC errors with descriptive messages
-- CLI displays user-friendly error messages
-- Daemon logs to `/var/log/netbird/client.log` (not journalctl)
-- Common errors:
-  - "cannot unmarshal string into...port" - Port type mismatch, fixed in `mergeInbounds()`
-  - "failed to load v2ray config" - Invalid JSON or v2ray-core compatibility issue
-  - "config file not found" - Check `/etc/netmie/v2ray-config.json` exists
+### 配置结构
+- 使用原始 JSON (`rawJSON []byte`) 传递给 xray-core，避免 Go 结构体序列化丢失字段
+- `FixConfigJSON()` 集中处理常见类型问题（端口字符串转数字、去重标签等）
+- 参见 `client/internal/v2ray/config.go` 和 `config_fix.go`
 
-## Testing Patterns
+### 分享链接与订阅
 
-- Unit tests use `_test.go` suffix
-- Mock implementations for testing (check `mock.go` files)
-- Integration tests in `client/cmd/` for CLI commands
-- Use `testutil_test.go` for common test utilities
+`vconfig` 命令支持多种输入格式：
+```bash
+# 分享链接（直接解析）
+netmie vconfig "vless://uuid@server:443?security=reality&..."
+netmie vconfig "vmess://base64..."
+netmie vconfig "trojan://password@server:443?..."
+netmie vconfig "ss://base64@server:port#remarks"
 
-## Linting Configuration
+# 订阅链接（获取节点列表）
+netmie vconfig "https://subscribe.example.com/sub" --node 2
 
-The project uses golangci-lint with specific rules in `.golangci.yaml`:
-- Enabled linters: errcheck, gosec, govet, staticcheck, revive, etc.
-- Exclusions for generated code and specific paths
-- Pre-push hook runs `make lint` on changed files
+# 加密 API（回退模式）
+netmie vconfig "https://api.example.com/v2ray/config"
+```
 
-## Common Development Tasks
+解析流程: 分享链接 → `ProfileItem` → xray-core JSON 配置
 
-### Adding a New V2Ray Command
-1. Create new file in `client/cmd/` (e.g., `vnewcmd.go`)
-2. Define cobra command with gRPC call to daemon
-3. Add RPC method to `client/proto/daemon.proto`
-4. Implement handler in `client/server/server.go`
-5. Run `make lint` before pushing
+### 错误处理
+- 守护进程返回带描述信息的 gRPC 错误
+- CLI 显示用户友好的错误消息
+- 守护进程日志: `/var/log/netbird/client.log`（不是 journalctl）
+- 常见错误:
+  - "cannot unmarshal string into...port" - 端口类型不匹配，由 `FixConfigJSON()` 自动修复
+  - "failed to load v2ray config" - 无效 JSON 或 xray-core 兼容性问题
+  - "config file not found" - 检查配置文件是否存在
 
-### V2Ray Configuration Management (vconfig)
+## 测试模式
 
-The `vconfig` command downloads and decrypts V2Ray configuration from HTTP endpoints using AES-256-GCM encryption.
+- 单元测试使用 `_test.go` 后缀
+- Mock 实现用于测试（参见 `mock.go` 文件）
+- `client/cmd/` 中有 CLI 命令的集成测试
+- `testutil_test.go` 提供通用测试工具
 
-**Setup:**
-1. Generate encryption key (one-time):
+## Lint 配置
+
+项目使用 golangci-lint，规则定义在 `.golangci.yaml`：
+- 启用的 linter: errcheck, gosec, govet, staticcheck, revive 等
+- 排除生成代码和特定路径
+- Pre-push hook 运行 `make lint` 检查修改文件
+
+## 常见开发任务
+
+### 添加新的 V2Ray 命令
+1. 在 `client/cmd/` 创建新文件（如 `vnewcmd.go`）
+2. 定义 cobra 命令，通过 gRPC 调用守护进程
+3. 在 `client/proto/daemon.proto` 添加 RPC 方法
+4. 在 `client/server/server.go` 实现处理器
+5. 推送前运行 `make lint`
+
+### V2Ray 配置管理 (vconfig)
+
+`vconfig` 命令支持三种配置来源：
+
+**1. 分享链接**
+直接解析 vless://, vmess://, trojan://, ss:// 格式的链接并转换为 xray-core 配置。
+
+**2. 订阅链接**
+获取 base64 编码的节点列表，使用 `--node` 参数选择节点（默认第 0 个）。
+
+**3. 加密 API（旧模式）**
+
+配置步骤：
+1. 生成加密密钥（一次性）：
    ```bash
    go run ./tools/generate-key/main.go
    ```
-   This outputs a base64-encoded 32-byte key.
+2. 将密钥复制到 `client/cmd/encryption_key.txt`
+3. 重新构建客户端（密钥在编译时嵌入）
+4. 与服务端共享密钥
 
-2. Copy the key to `client/cmd/encryption_key.txt`:
-   ```bash
-   cp client/cmd/encryption_key.txt.example client/cmd/encryption_key.txt
-   # Edit encryption_key.txt and paste the generated key
-   ```
-
-3. Rebuild the client binary (key is embedded at compile time):
-   ```bash
-   go build -o ./netmie ./client
-   ```
-
-4. Share the same key with your server for encryption.
-
-**Client usage:**
-```bash
-# Download and decrypt config from HTTP endpoint
-netmie vconfig https://config-server.com/v2ray-config
-```
-
-**How it works:**
-1. CLI downloads encrypted config from HTTP URL (expects JSON response with `{code: 20000, data: {data: "base64", encrypted: true}}`)
-2. Decrypts using embedded AES-256 key (from `encryption_key.txt`)
-3. Merges server-provided outbounds with client-generated inbounds (HTTP proxy on specified port)
-4. **Important:** Fixes port type conversion - server may return port as string, client converts to int
-5. Sends merged config to daemon via gRPC
-6. Daemon validates and stores config at `/etc/netmie/v2ray-config.json`
-
-**Security notes:**
-- Encryption key is embedded in binary at compile time (base64-encoded)
-- `encryption_key.txt` is in `.gitignore` and NOT committed to git
-- Only clients with correct key can decrypt config
-- AES-256-GCM provides both confidentiality and authenticity
-- Each encryption uses random nonce (no two ciphertexts are identical)
-- If key is compromised, regenerate key, rebuild binary, and redeploy
-
-**Server response format:**
-The server must return JSON in this format:
+服务端响应格式：
 ```json
 {
   "code": 20000,
@@ -240,62 +248,50 @@ The server must return JSON in this format:
 }
 ```
 
-The decrypted config should contain outbounds with VMess/VLESS servers. Example entry format:
-```json
-{
-  "ps": "server-name",
-  "port": "17893",  // Can be string or int, client will convert
-  "id": "uuid",
-  "aid": 0,
-  "net": "tcp",
-  "type": "none",
-  "tls": "none",
-  "add": "server-ip"
-}
-```
+**安全说明：**
+- 加密密钥在编译时嵌入二进制（base64 编码）
+- `encryption_key.txt` 在 `.gitignore` 中，不会提交到 git
+- AES-256-GCM 提供机密性和完整性保护
+- 每次加密使用随机 nonce
 
-**Common issues:**
-- Port type mismatch: If v2ray-core reports "cannot unmarshal string into...port of type uint16", the server is returning port as string. The `mergeInbounds()` function in `vconfig.go` handles this conversion automatically.
-- Config structure: Use `json.RawMessage` for nested settings to preserve exact JSON structure when passing to v2ray-core.
-
-### Debugging V2Ray Issues
+### 调试 V2Ray 问题
 ```bash
-# Check daemon status
+# 检查守护进程状态
 sudo systemctl status netbird
 
-# View daemon logs (daemon logs to file, not journalctl)
+# 查看守护进程日志
 sudo tail -f /var/log/netbird/client.log
 
-# Filter V2Ray-related logs
+# 过滤 V2Ray 相关日志
 sudo grep -i v2ray /var/log/netbird/client.log
 
-# Check V2Ray status via CLI
+# 通过 CLI 检查 V2Ray 状态
 netmie vstatus
 
-# Verify configuration
+# 查看配置
 cat /etc/netmie/v2ray-config.json
 
-# Check port availability
+# 检查端口占用
 netstat -tlnp | grep 10808
 ```
 
-### Modifying V2Ray Engine
-- Changes to `client/internal/v2ray/engine.go` affect all V2Ray operations
-- Ensure thread-safety with mutex locks
-- Test with both proxy and TUN modes
-- Update status tracking in `EngineStatus` enum if needed
+### 修改 V2Ray 引擎
+- 修改 `client/internal/v2ray/engine.go` 会影响所有 V2Ray 操作
+- 确保使用 mutex 保证线程安全
+- 同时测试 proxy 和 TUN 模式
+- 如需要，更新 `EngineStatus` 枚举
 
-## Dependencies
+## 依赖
 
 - Go 1.25+
-- v2ray-core v5.46.0 (imported as dependency)
-- gRPC and Protocol Buffers
+- xtls/xray-core（作为依赖导入）
+- gRPC 和 Protocol Buffers
 - Linux: iproute2, iptables/nftables
-- macOS/Windows: No additional system dependencies
+- macOS/Windows: 无额外系统依赖
 
-## Platform-Specific Code
+## 平台相关代码
 
-- `client/firewall/` - Platform-specific firewall rules (Linux iptables/nftables, Windows USP filter)
-- `client/internal/v2ray/tun_*.go` - TUN interface implementations per platform
-- `client/cmd/debug_*.go` - Platform-specific debug commands
-- `client/server/state_*.go` - Platform-specific state management
+- `client/firewall/` - 平台相关防火墙规则 (Linux iptables/nftables, Windows USP filter)
+- `client/internal/v2ray/tun_*.go` - 各平台 TUN 接口实现
+- `client/cmd/debug_*.go` - 平台相关调试命令
+- `client/server/state_*.go` - 平台相关状态管理

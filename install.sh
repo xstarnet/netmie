@@ -294,13 +294,18 @@ main() {
         current_version=$("${INSTALL_DIR}/${CLI_NAME}" version 2>/dev/null || echo "unknown")
         echo "当前版本: $current_version"
         echo ""
-        read -p "是否重新安装? (y/N): " -n 1 -r
+        read -p "是否重新安装? (y/N): " -n 1 -r < /dev/tty
         echo ""
         if [[ ! $REPLY =~ ^[Yy]$ ]]; then
             echo "安装已取消"
             exit 0
         fi
         echo ""
+
+        # 重新安装前停止 service
+        echo "正在停止现有的 Netmie 服务..."
+        ${SUDO} "${INSTALL_DIR}/${CLI_NAME}" service stop 2>/dev/null || true
+        sleep 1
     fi
 
     # 下载并安装
