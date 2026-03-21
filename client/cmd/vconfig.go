@@ -178,28 +178,26 @@ func downloadConfig(url string) ([]byte, error) {
 		return nil, err
 	}
 
-	// Parse JSON response
+	// Parse JSON response: {"data":"...", "encrypted":true}
 	var response struct {
-		Data struct {
-			Data      string `json:"data"`
-			Encrypted bool   `json:"encrypted"`
-		} `json:"data"`
-		Code int `json:"code"`
+		Data      string `json:"data"`
+		Encrypted bool   `json:"encrypted"`
+		Error     string `json:"error"`
 	}
 
 	if err := json.Unmarshal(data, &response); err != nil {
 		return nil, fmt.Errorf("failed to parse response: %w", err)
 	}
 
-	if response.Code != 20000 {
-		return nil, fmt.Errorf("server returned error code: %d", response.Code)
+	if response.Error != "" {
+		return nil, fmt.Errorf("server error: %s", response.Error)
 	}
 
-	if !response.Data.Encrypted {
+	if !response.Encrypted {
 		return nil, fmt.Errorf("server returned unencrypted data")
 	}
 
-	return []byte(response.Data.Data), nil
+	return []byte(response.Data), nil
 }
 
 // decryptConfig decrypts AES-256-GCM encrypted config with embedded key
