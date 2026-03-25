@@ -155,6 +155,26 @@ func (c *Client) SetV2RayConfigFromSubscriptionNode(nodeIndex int) error {
 	return c.setV2RayConfigFromJSON(configJSON)
 }
 
+// SetV2RayConfigFromAllNodes sets V2Ray config using ALL previously fetched subscription
+// nodes with a balancer (leastPing strategy + observatory). This enables automatic
+// best-node selection and failover. Call FetchV2RaySubscription first.
+func (c *Client) SetV2RayConfigFromAllNodes() error {
+	c.connectionMutex.Lock()
+	items := c.subscriptionItems
+	c.connectionMutex.Unlock()
+
+	if len(items) == 0 {
+		return fmt.Errorf("no subscription data, call FetchV2RaySubscription first")
+	}
+
+	configJSON, err := v2ray.ConvertMultiToXrayJSON(items, "127.0.0.1", 10808)
+	if err != nil {
+		return fmt.Errorf("failed to convert to xray config: %w", err)
+	}
+
+	return c.setV2RayConfigFromJSON(configJSON)
+}
+
 // setV2RayConfigFromJSON writes raw JSON config to file and sets the path.
 func (c *Client) setV2RayConfigFromJSON(configJSON []byte) error {
 	configPath := c.getV2RayConfigPath()

@@ -5,6 +5,7 @@ package cmd
 import (
 	"context"
 	"fmt"
+	"os"
 	"runtime"
 	"strings"
 	"sync"
@@ -80,6 +81,10 @@ func newSVCConfig() (*service.Config, error) {
 
 	if runtime.GOOS == "linux" {
 		config.EnvVars["SYSTEMD_UNIT"] = serviceName
+		// Ensure HOME is set so os.UserHomeDir() works in systemd services
+		if home, err := os.UserHomeDir(); err == nil {
+			config.EnvVars["HOME"] = home
+		}
 	}
 
 	return config, nil

@@ -114,14 +114,14 @@ download_binary() {
     echo "下载 Netmie for ${os_type}/${arch}..."
     echo "URL: ${download_url}"
 
-    # 下载文件
+    # 下载文件（显示进度）
     local download_success=false
     if command -v curl > /dev/null 2>&1; then
-        if curl -fsSL -o "${tmp_dir}/${filename}" "$download_url" 2>/dev/null; then
+        if curl -fL --progress-bar -o "${tmp_dir}/${filename}" "$download_url"; then
             download_success=true
         fi
     elif command -v wget > /dev/null 2>&1; then
-        if wget -q -O "${tmp_dir}/${filename}" "$download_url" 2>/dev/null; then
+        if wget --show-progress -O "${tmp_dir}/${filename}" "$download_url"; then
             download_success=true
         fi
     else

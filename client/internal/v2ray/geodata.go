@@ -167,21 +167,19 @@ func (m *GeoDataManager) downloadAll(transport http.RoundTripper) error {
 
 	// Download geoip.dat
 	geoIPPath := filepath.Join(m.config.DataDir, geoIPFileName)
-	log.Infof("Downloading geoip.dat from %s ...", m.config.GeoIPURL)
+	log.Infof("Downloading geoip.dat ...")
 	if err := downloadFile(m.config.GeoIPURL, geoIPPath, transport); err != nil {
 		return fmt.Errorf("failed to download geoip.dat: %w", err)
 	}
-	log.Infof("geoip.dat downloaded (%s)", fileSize(geoIPPath))
 
 	// Download geosite.dat
 	geoSitePath := filepath.Join(m.config.DataDir, geoSiteFileName)
-	log.Infof("Downloading geosite.dat from %s ...", m.config.GeoSiteURL)
+	log.Infof("Downloading geosite.dat ...")
 	if err := downloadFile(m.config.GeoSiteURL, geoSitePath, transport); err != nil {
 		// Clean up geoip.dat if geosite download fails
 		os.Remove(geoIPPath)
 		return fmt.Errorf("failed to download geosite.dat: %w", err)
 	}
-	log.Infof("geosite.dat downloaded (%s)", fileSize(geoSitePath))
 
 	// Write timestamp
 	m.touchTimestamp()
@@ -215,6 +213,8 @@ func downloadFile(url, destPath string, transport http.RoundTripper) error {
 		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, resp.Status)
 	}
 
+	totalSize := resp.ContentLength
+
 	// Write to temp file first, then rename (atomic)
 	tmpPath := destPath + ".tmp"
 	out, err := os.Create(tmpPath)
@@ -222,8 +222,14 @@ func downloadFile(url, destPath string, transport http.RoundTripper) error {
 		return fmt.Errorf("failed to create temp file: %w", err)
 	}
 
-	_, err = io.Copy(out, resp.Body)
+	pw := &progressWriter{
+		total:     totalSize,
+		startTime: time.Now(),
+		fileName:  filepath.Base(destPath),
+	}
+	_, err = io.Copy(out, io.TeeReader(resp.Body, pw))
 	out.Close()
+	pw.finish()
 	if err != nil {
 		os.Remove(tmpPath)
 		return fmt.Errorf("failed to write file: %w", err)
@@ -237,18 +243,62 @@ func downloadFile(url, destPath string, transport http.RoundTripper) error {
 	return nil
 }
 
-func fileSize(path string) string {
-	info, err := os.Stat(path)
-	if err != nil {
-		return "unknown"
+// progressWriter tracks download progress and logs periodically.
+type progressWriter struct {
+	total      int64
+	written    int64
+	startTime  time.Time
+	lastLog    time.Time
+	fileName   string
+}
+
+func (pw *progressWriter) Write(p []byte) (int, error) {
+	n := len(p)
+	pw.written += int64(n)
+
+	now := time.Now()
+	if now.Sub(pw.lastLog) >= 2*time.Second {
+		pw.lastLog = now
+		pw.logProgress(false)
 	}
-	size := info.Size()
-	switch {
-	case size >= 1<<20:
-		return fmt.Sprintf("%.1f MB", float64(size)/float64(1<<20))
-	case size >= 1<<10:
-		return fmt.Sprintf("%.1f KB", float64(size)/float64(1<<10))
-	default:
-		return fmt.Sprintf("%d B", size)
+	return n, nil
+}
+
+func (pw *progressWriter) finish() {
+	pw.logProgress(true)
+}
+
+func (pw *progressWriter) logProgress(done bool) {
+	elapsed := time.Since(pw.startTime).Seconds()
+	if elapsed < 0.01 {
+		return
+	}
+
+	speed := float64(pw.written) / elapsed
+	speedStr := formatBytes(speed) + "/s"
+	writtenStr := formatBytes(float64(pw.written))
+
+	if pw.total > 0 {
+		pct := float64(pw.written) / float64(pw.total) * 100
+		totalStr := formatBytes(float64(pw.total))
+		if done {
+			log.Infof("%s: %s / %s (100%%) %s", pw.fileName, totalStr, totalStr, speedStr)
+		} else {
+			log.Infof("%s: %s / %s (%.0f%%) %s", pw.fileName, writtenStr, totalStr, pct, speedStr)
+		}
+	} else {
+		log.Infof("%s: %s %s", pw.fileName, writtenStr, speedStr)
 	}
 }
+
+func formatBytes(b float64) string {
+	switch {
+	case b >= 1<<20:
+		return fmt.Sprintf("%.1f MB", b/float64(1<<20))
+	case b >= 1<<10:
+		return fmt.Sprintf("%.1f KB", b/float64(1<<10))
+	default:
+		return fmt.Sprintf("%.0f B", b)
+	}
+}
+

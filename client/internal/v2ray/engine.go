@@ -56,6 +56,8 @@ type Engine struct {
 	routeManager  *RouteManager
 	xrayWrapper   *XrayWrapper
 	geoDataDir    string // directory for geoip.dat/geosite.dat (empty = default)
+	proxyAll      bool   // true = all traffic via proxy (strip geo routing rules)
+	logFilePath   string // if set, xray-core error/access logs go to this file
 	ctx           context.Context
 	cancel        context.CancelFunc
 }
@@ -87,6 +89,24 @@ func NewEngineWithGeoDir(configPath string, mode EngineMode, geoDataDir string) 
 		configManager: NewConfigManager(configPath),
 		geoDataDir:    geoDataDir,
 	}
+}
+
+// SetProxyAll controls whether all traffic goes through the proxy.
+// When true, geo-based routing rules are stripped so all traffic uses the proxy outbound.
+// When false (default), geo routing rules are preserved (CN direct, others proxy).
+// Must be called before Start().
+func (e *Engine) SetProxyAll(proxyAll bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.proxyAll = proxyAll
+}
+
+// SetLogFilePath sets the file path for xray-core error/access logs.
+// Must be called before Start().
+func (e *Engine) SetLogFilePath(path string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.logFilePath = path
 }
 
 // Start starts the V2Ray engine
@@ -150,14 +170,36 @@ func (e *Engine) Start(ctx context.Context) error {
 		}
 	}
 
-	// If geo data is not available, strip geo-dependent routing rules to avoid xray-core errors
 	rawJSON := e.configManager.GetRawJSON()
-	if !geoAvailable {
+	if !geoAvailable || e.proxyAll {
+		// Strip geo routing rules if geo data unavailable or user wants all traffic via proxy
+		if e.proxyAll {
+			log.Info("ProxyAll mode: stripping geo routing rules, all traffic will use proxy")
+		}
 		stripped, err := StripGeoRoutingRules(rawJSON)
 		if err != nil {
 			log.Warnf("Failed to strip geo routing rules: %v", err)
 		} else {
 			rawJSON = stripped
+		}
+	} else {
+		// Geo available + smart routing: ensure geo rules exist (CN direct, ads blocked)
+		log.Info("Smart routing: injecting geo rules (CN direct, ads blocked, others via proxy/balancer)")
+		injected, err := EnsureGeoRoutingRules(rawJSON)
+		if err != nil {
+			log.Warnf("Failed to inject geo routing rules: %v", err)
+		} else {
+			rawJSON = injected
+		}
+	}
+
+	// Inject xray-core log file path if set
+	if e.logFilePath != "" {
+		injected, err := InjectLogPath(rawJSON, e.logFilePath)
+		if err != nil {
+			log.Warnf("Failed to inject log path: %v", err)
+		} else {
+			rawJSON = injected
 		}
 	}
 
@@ -176,7 +218,8 @@ func (e *Engine) Start(ctx context.Context) error {
 	log.Infof("V2Ray engine started successfully in %s mode", e.getModeString())
 
 	// After successful start, download geo data in background via the proxy
-	if !geoAvailable || geoManager.NeedsUpdate() {
+	// Skip if proxyAll is set (geo data not needed) or geoDataDir is empty (e.g. iOS)
+	if !e.proxyAll && e.geoDataDir != "" && (!geoAvailable || geoManager.NeedsUpdate()) {
 		go e.downloadGeoViaProxy(geoManager)
 	}
 

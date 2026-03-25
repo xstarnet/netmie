@@ -848,7 +848,13 @@ message ExposeServiceReady {
 }
 
 // V2Ray messages
-message VUpRequest {}
+message VUpRequest {
+  string routeMode = 1;          // "auto" (geo-based split routing) or "all" (proxy all traffic)
+  string configSourceURL = 2;    // URL to fetch config from (for refresh)
+  string configSourceType = 3;   // "share", "subscription", "encrypted"
+  string inboundHost = 4;        // inbound listen host (default "127.0.0.1")
+  int32  inboundPort = 5;        // inbound listen port (default 10808)
+}
 
 message VUpResponse {
   bool success = 1;
@@ -873,6 +879,7 @@ message VStatusResponse {
 
 message VConfigRequest {
   string configPath = 1;
+  string routeMode = 2;  // "auto" (geo-based split routing) or "all" (proxy all traffic)
 }
 
 message VConfigResponse {

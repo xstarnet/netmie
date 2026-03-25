@@ -95,8 +95,14 @@ type Server struct {
 	jwtCache *jwtCache
 
 	// V2Ray engine
-	v2rayEngine *v2ray.Engine
-	v2rayMutex  sync.Mutex
+	v2rayEngine      *v2ray.Engine
+	v2rayMutex       sync.Mutex
+	v2rayRefreshStop chan struct{} // closed to stop config refresh goroutine
+	v2rayRouteMode   string       // current route mode for refresh restarts
+	v2raySourceURL   string       // config source URL for periodic refresh
+	v2raySourceType  string       // "encrypted", "subscription", "share"
+	v2rayInboundHost string       // inbound host for config regeneration
+	v2rayInboundPort int          // inbound port for config regeneration
 }
 
 type oauthAuthFlow struct {
@@ -1737,11 +1743,42 @@ func (s *Server) VUp(ctx context.Context, req *proto.VUpRequest) (*proto.VUpResp
 		}, nil
 	}
 
-	// Get V2Ray config path
 	configPath := v2ray.DefaultConfigPath()
+
+	// For encrypted config source: re-fetch before starting
+	if req.ConfigSourceType == "encrypted" && req.ConfigSourceURL != "" {
+		host := req.InboundHost
+		if host == "" {
+			host = v2ray.DefaultInboundHost
+		}
+		port := int(req.InboundPort)
+		if port == 0 {
+			port = v2ray.DefaultInboundPort
+		}
+
+		log.Infof("Fetching encrypted config from %s ...", req.ConfigSourceURL)
+		freshConfig, err := v2ray.FetchEncryptedConfig(req.ConfigSourceURL, host, port)
+		if err != nil {
+			log.Warnf("Failed to fetch fresh config: %v, falling back to existing config", err)
+		} else {
+			// Write fresh config to disk
+			if writeErr := os.MkdirAll(filepath.Dir(configPath), 0755); writeErr == nil {
+				if writeErr = os.WriteFile(configPath, freshConfig, 0644); writeErr != nil {
+					log.Warnf("Failed to write fresh config: %v", writeErr)
+				} else {
+					log.Info("Fresh config fetched and saved")
+				}
+			}
+		}
+	}
 
 	// Create V2Ray engine
 	engine := v2ray.NewEngine(configPath)
+
+	// Set route mode
+	if req.RouteMode == "all" {
+		engine.SetProxyAll(true)
+	}
 
 	// Start V2Ray
 	if err := engine.Start(ctx); err != nil {
@@ -1753,7 +1790,17 @@ func (s *Server) VUp(ctx context.Context, req *proto.VUpRequest) (*proto.VUpResp
 	}
 
 	s.v2rayEngine = engine
+	s.v2rayRouteMode = req.RouteMode
+	s.v2raySourceURL = req.ConfigSourceURL
+	s.v2raySourceType = req.ConfigSourceType
+	s.v2rayInboundHost = req.InboundHost
+	s.v2rayInboundPort = int(req.InboundPort)
 	log.Info("V2Ray started successfully")
+
+	// Start periodic config refresh for encrypted sources
+	if req.ConfigSourceType == "encrypted" && req.ConfigSourceURL != "" {
+		s.startConfigRefresh()
+	}
 
 	return &proto.VUpResponse{
 		Success: true,
@@ -1773,6 +1820,9 @@ func (s *Server) VDown(ctx context.Context, req *proto.VDownRequest) (*proto.VDo
 			Message: "V2Ray is not running",
 		}, nil
 	}
+
+	// Stop config refresh goroutine
+	s.stopConfigRefresh()
 
 	// Stop V2Ray
 	if err := s.v2rayEngine.Stop(); err != nil {
@@ -1913,6 +1963,9 @@ func (s *Server) VConfig(ctx context.Context, req *proto.VConfigRequest) (*proto
 	if wasRunning {
 		log.Info("Restarting V2Ray with new configuration...")
 		engine := v2ray.NewEngine(targetPath)
+		if req.RouteMode == "all" {
+			engine.SetProxyAll(true)
+		}
 		if err := engine.Start(ctx); err != nil {
 			return &proto.VConfigResponse{
 				Success: false,
@@ -1927,5 +1980,108 @@ func (s *Server) VConfig(ctx context.Context, req *proto.VConfigRequest) (*proto
 		Success: true,
 		Message: "Configuration updated successfully",
 	}, nil
+}
+
+// startConfigRefresh starts a background goroutine that periodically refreshes
+// the encrypted config. Must be called with v2rayMutex held.
+func (s *Server) startConfigRefresh() {
+	s.stopConfigRefresh() // stop any existing refresh
+	s.v2rayRefreshStop = make(chan struct{})
+	stop := s.v2rayRefreshStop
+
+	log.Info("Starting config refresh timer (interval: 1h)")
+	go func() {
+		ticker := time.NewTicker(1 * time.Hour)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				s.refreshConfig()
+			case <-stop:
+				log.Info("Config refresh timer stopped")
+				return
+			}
+		}
+	}()
+}
+
+// stopConfigRefresh stops the config refresh goroutine. Must be called with v2rayMutex held.
+func (s *Server) stopConfigRefresh() {
+	if s.v2rayRefreshStop != nil {
+		close(s.v2rayRefreshStop)
+		s.v2rayRefreshStop = nil
+	}
+}
+
+// refreshConfig fetches config from the source URL and restarts xray if outbounds changed.
+func (s *Server) refreshConfig() {
+	s.v2rayMutex.Lock()
+	defer s.v2rayMutex.Unlock()
+
+	if s.v2rayEngine == nil || s.v2rayEngine.GetStatus() != v2ray.StatusRunning {
+		return
+	}
+
+	if s.v2raySourceType != "encrypted" || s.v2raySourceURL == "" {
+		return
+	}
+
+	host := s.v2rayInboundHost
+	if host == "" {
+		host = v2ray.DefaultInboundHost
+	}
+	port := s.v2rayInboundPort
+	if port == 0 {
+		port = v2ray.DefaultInboundPort
+	}
+
+	log.Infof("Refreshing encrypted config from %s ...", s.v2raySourceURL)
+	newConfig, err := v2ray.FetchEncryptedConfig(s.v2raySourceURL, host, port)
+	if err != nil {
+		log.Warnf("Config refresh failed: %v (will retry in 1h)", err)
+		return
+	}
+
+	// Read current config from disk
+	configPath := v2ray.DefaultConfigPath()
+	oldConfig, err := os.ReadFile(configPath)
+	if err != nil {
+		log.Warnf("Failed to read current config for comparison: %v", err)
+		oldConfig = nil
+	}
+
+	// Compare outbound addresses
+	if oldConfig != nil && !v2ray.OutboundAddressesChanged(oldConfig, newConfig) {
+		log.Info("Config refresh: outbound addresses unchanged, no restart needed")
+		return
+	}
+
+	log.Info("Config refresh: outbound addresses changed, restarting xray-core...")
+
+	// Write new config
+	if err := os.WriteFile(configPath, newConfig, 0644); err != nil {
+		log.Errorf("Config refresh: failed to write new config: %v", err)
+		return
+	}
+
+	// Stop current engine
+	if err := s.v2rayEngine.Stop(); err != nil {
+		log.Errorf("Config refresh: failed to stop engine: %v", err)
+		return
+	}
+
+	// Start new engine
+	engine := v2ray.NewEngine(configPath)
+	if s.v2rayRouteMode == "all" {
+		engine.SetProxyAll(true)
+	}
+	if err := engine.Start(context.Background()); err != nil {
+		log.Errorf("Config refresh: failed to restart engine: %v", err)
+		s.v2rayEngine = nil
+		return
+	}
+
+	s.v2rayEngine = engine
+	log.Info("Config refresh: xray-core restarted with updated config")
 }
 

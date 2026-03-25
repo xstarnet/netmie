@@ -46,20 +46,25 @@ func (xw *XrayWrapper) Start(ctx context.Context) error {
 	reader := bytes.NewReader(xw.rawJSON)
 	v2rayConfig, err := core.LoadConfig("json", reader)
 	if err != nil {
+		log.Errorf("core.LoadConfig failed: %v", err)
 		return fmt.Errorf("failed to load v2ray config: %w", err)
 	}
+	log.Info("v2ray config loaded successfully")
 
 	// Create v2ray instance
 	instance, err := core.New(v2rayConfig)
 	if err != nil {
+		log.Errorf("core.New failed: %v", err)
 		return fmt.Errorf("failed to create v2ray instance: %w", err)
 	}
+	log.Info("v2ray instance created successfully")
 
 	// Create context for v2ray
 	xw.ctx, xw.cancel = context.WithCancel(ctx)
 
 	// Start v2ray instance
 	if err := instance.Start(); err != nil {
+		log.Errorf("instance.Start failed: %v", err)
 		_ = instance.Close()
 		return fmt.Errorf("failed to start v2ray: %w", err)
 	}

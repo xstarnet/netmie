@@ -22,6 +22,12 @@ Netmie 是基于 NetBird 的 P2P VPN 方案，集成了 V2Ray (xray-core) 代理
 # 构建客户端二进制
 go build -o ./netmie ./client
 
+# 交叉编译
+./build.sh linux amd64
+
+# 部署到远端服务器
+./deploy.sh aliyun
+
 # 安装并重启守护进程（开发环境）
 # 此脚本会自动停止并移除现有服务后重新安装
 ./dev-install.sh
@@ -73,7 +79,7 @@ make setup-hooks
 ### 通信流程
 
 ```
-CLI 命令 (vup, vdown, vstatus, vconfig)
+CLI 命令 (vup, vdown, vstatus, vconfig, update)
     ↓
 gRPC over Unix Socket (/var/run/netbird.sock)
     ↓
@@ -85,20 +91,28 @@ V2Ray 引擎 / NetBird 引擎
 ### 核心模块
 
 **CLI 命令** (`client/cmd/`)
-- `vup.go` - 启动 V2Ray 代理
+- `vup.go` - 启动 V2Ray 代理（传递配置源信息给 daemon）
 - `vdown.go` - 停止 V2Ray 代理
 - `vstatus.go` - 查看 V2Ray 状态
-- `vconfig.go` - 通过分享链接、订阅 URL 或加密 API 更新 V2Ray 配置
-- `geo_update.go` - 手动更新 geoip/geosite 数据
+- `vconfig.go` - V2Ray 配置管理（父命令）+ 共享辅助函数
+- `vconfig_add.go` - 添加代理 URL（分享链接、订阅、加密 API）
+- `vconfig_ls.go` - 列出所有已保存的 URL
+- `vconfig_use.go` - 按索引切换活跃 URL
+- `vconfig_remove.go` - 按索引删除 URL
+- `vconfig_route.go` - 设置路由模式（auto/all）
+- `vconfig_geo.go` - 管理 geo 数据（update 子命令）
+- `geo_update.go` - 手动更新 geoip/geosite 数据（顶层命令）
+- `update.go` - 自动更新客户端二进制（Linux，下载+替换+重装服务）
 - `up.go`, `down.go`, `status.go` - NetBird 对应命令
 - `root.go` - 根命令和 gRPC 连接工具
 
 **守护进程** (`client/server/server.go`)
 - 实现 gRPC 服务方法，包含 V2Ray RPC 处理器
-- `VUp()` - 启动 V2Ray 引擎
-- `VDown()` - 停止 V2Ray 引擎
+- `VUp()` - 启动 V2Ray 引擎；encrypted 类型先重新拉取配置，启动后开 1h 定时刷新
+- `VDown()` - 停止 V2Ray 引擎和配置刷新定时器
 - `VStatus()` - 返回 V2Ray 状态和配置版本
 - `VConfig()` - 更新 V2Ray 配置
+- `startConfigRefresh()` / `refreshConfig()` - 定时刷新 encrypted 配置，检测 outbound 地址变化后自动重启
 - 使用独立的 mutex 管理 NetBird 和 V2Ray 引擎
 
 **V2Ray 引擎** (`client/internal/v2ray/`)
@@ -110,7 +124,10 @@ V2Ray 引擎 / NetBird 引擎
 - `shareurl_vless.go` / `shareurl_vmess.go` / `shareurl_trojan.go` / `shareurl_ss.go` - 各协议解析器
 - `shareurl_convert.go` - ProfileItem 转 xray-core JSON 配置
 - `subscription.go` - 订阅链接获取与解析
-- `geodata.go` - 统一的 GeoIP/GeoSite 数据管理
+- `encrypted_config.go` - 加密 API 配置的下载、解密、合并（CLI 和 daemon 共用）
+- `outbound_diff.go` - 提取 outbound 地址并比较差异（用于定时刷新）
+- `vconfig_store.go` - 持久化 URL 列表和设置（`~/.netmie/vconfig-store.json`）
+- `geodata.go` - 统一的 GeoIP/GeoSite 数据管理（带下载进度显示）
 - `router.go` - 路由配置
 - `tun.go`, `tun_linux.go`, `tun_darwin.go`, `tun_windows.go` - TUN 接口支持
 
@@ -126,6 +143,8 @@ V2Ray 引擎 / NetBird 引擎
 - `VStatus(VStatusRequest) -> VStatusResponse` - 获取状态和配置版本
 - `VConfig(VConfigRequest) -> VConfigResponse` - 更新配置
 
+`VUpRequest` 包含字段：`routeMode`、`configSourceURL`、`configSourceType`、`inboundHost`、`inboundPort`
+
 协议定义在 `client/proto/daemon.proto`。
 
 ## 配置
@@ -137,6 +156,12 @@ V2Ray 引擎 / NetBird 引擎
 - 配置由守护进程加载并在启动前验证
 - 守护进程日志: `/var/log/netbird/client.log`
 
+### VConfig Store
+- 路径: `~/.netmie/vconfig-store.json`
+- 存储 URL 列表、活跃索引、路由模式、host/port
+- URL 类型: `share`（分享链接）、`subscription`（订阅）、`encrypted`（加密 API）
+- 订阅类型失败时自动 fallback 到 encrypted 并修正存储的类型
+
 ### 守护进程 Socket
 - Unix socket 路径: `/var/run/netbird.sock`
 - 用于 CLI 与守护进程通信
@@ -145,13 +170,21 @@ V2Ray 引擎 / NetBird 引擎
 ## 重要实现细节
 
 ### V2Ray 生命周期
-1. CLI 发送 `VUp` RPC 到守护进程
+1. CLI 发送 `VUp` RPC 到守护进程（包含配置源 URL、类型、路由模式）
 2. 守护进程获取 `v2rayMutex` 锁
-3. 守护进程从配置路径加载配置
-4. 检查 geo 数据是否可用，设置 `XRAY_LOCATION_ASSET` 环境变量
-5. 如果 geo 数据不可用，剥离 geo 相关路由规则以避免 xray-core 报错
-6. 使用原始 JSON 创建并启动 xray-core（保留所有字段如 realitySettings 等）
-7. 启动成功后，后台通过本地代理下载 geo 数据
+3. 如果配置源类型是 `encrypted`，先从 URL 重新拉取最新配置
+4. 守护进程从配置路径加载配置
+5. 检查 geo 数据是否可用，设置 `XRAY_LOCATION_ASSET` 环境变量
+6. 如果 geo 数据不可用，剥离 geo 相关路由规则以避免 xray-core 报错
+7. 使用原始 JSON 创建并启动 xray-core（保留所有字段如 realitySettings 等）
+8. 启动成功后，后台通过本地代理下载 geo 数据
+9. 如果是 encrypted 类型，启动 1 小时定时刷新（检测 outbound 地址变化后自动重启 xray）
+
+### 配置定时刷新（encrypted 类型）
+- `startConfigRefresh()` 启动 1 小时间隔的定时器
+- `refreshConfig()` 拉取新配置 → `OutboundAddressesChanged()` 比对 outbound 地址 → 变了就写入磁盘并 stop+start xray-core
+- `VDown` 时通过 `stopConfigRefresh()` 停止定时器
+- xray-core 不支持热更新配置，必须重启
 
 ### 配置更新
 - `VConfig` RPC 接受临时配置文件的绝对路径
@@ -167,22 +200,40 @@ V2Ray 引擎 / NetBird 引擎
 
 ### 分享链接与订阅
 
-`vconfig` 命令支持多种输入格式：
+`vconfig add` 命令支持多种输入格式：
 ```bash
 # 分享链接（直接解析）
-netmie vconfig "vless://uuid@server:443?security=reality&..."
-netmie vconfig "vmess://base64..."
-netmie vconfig "trojan://password@server:443?..."
-netmie vconfig "ss://base64@server:port#remarks"
+netmie vconfig add "vless://uuid@server:443?security=reality&..."
+netmie vconfig add "vmess://base64..."
+netmie vconfig add "trojan://password@server:443?..."
+netmie vconfig add "ss://base64@server:port#remarks"
 
 # 订阅链接（获取节点列表）
-netmie vconfig "https://subscribe.example.com/sub" --node 2
+netmie vconfig add "https://subscribe.example.com/sub" --node 2
+netmie vconfig add "https://subscribe.example.com/sub" --all  # 所有节点 + balancer
 
-# 加密 API（回退模式）
-netmie vconfig "https://api.example.com/v2ray/config"
+# 加密 API
+netmie vconfig add "https://api.example.com/v2ray/outbounds"
+```
+
+管理命令：
+```bash
+netmie vconfig ls                # 列出所有 URL
+netmie vconfig use <index>       # 切换活跃 URL
+netmie vconfig remove <index>    # 删除 URL
+netmie vconfig route <auto|all>  # 设置路由模式
+netmie vconfig geo update        # 更新 geo 数据
 ```
 
 解析流程: 分享链接 → `ProfileItem` → xray-core JSON 配置
+
+### 自动更新
+```bash
+netmie update  # 下载最新版本，替换二进制，重装服务（Linux）
+```
+- 从 `https://www.miemie.tech/netmie/release/netbird-{os}-{arch}.gz` 下载
+- 使用 `os.Rename` 原子替换避免 "text file busy"
+- 自动 stop → uninstall → install → start 服务
 
 ### 错误处理
 - 守护进程返回带描述信息的 gRPC 错误
@@ -224,9 +275,9 @@ netmie vconfig "https://api.example.com/v2ray/config"
 直接解析 vless://, vmess://, trojan://, ss:// 格式的链接并转换为 xray-core 配置。
 
 **2. 订阅链接**
-获取 base64 编码的节点列表，使用 `--node` 参数选择节点（默认第 0 个）。
+获取 base64 编码的节点列表，使用 `--node` 参数选择节点（默认第 0 个），或 `--all` 使用所有节点 + leastPing balancer。
 
-**3. 加密 API（旧模式）**
+**3. 加密 API**
 
 配置步骤：
 1. 生成加密密钥（一次性）：
@@ -237,14 +288,11 @@ netmie vconfig "https://api.example.com/v2ray/config"
 3. 重新构建客户端（密钥在编译时嵌入）
 4. 与服务端共享密钥
 
-服务端响应格式：
+服务端响应格式（gateway `/api/v1/v2ray/outbounds`）：
 ```json
 {
-  "code": 20000,
-  "data": {
-    "data": "base64-encoded-encrypted-config",
-    "encrypted": true
-  }
+  "data": "base64-encoded-encrypted-config",
+  "encrypted": true
 }
 ```
 
@@ -265,11 +313,17 @@ sudo tail -f /var/log/netbird/client.log
 # 过滤 V2Ray 相关日志
 sudo grep -i v2ray /var/log/netbird/client.log
 
+# 过滤配置刷新日志
+sudo grep -i "refresh" /var/log/netbird/client.log
+
 # 通过 CLI 检查 V2Ray 状态
 netmie vstatus
 
 # 查看配置
 cat /etc/netmie/v2ray-config.json
+
+# 查看 vconfig store
+cat ~/.netmie/vconfig-store.json
 
 # 检查端口占用
 netstat -tlnp | grep 10808
@@ -294,4 +348,11 @@ netstat -tlnp | grep 10808
 - `client/firewall/` - 平台相关防火墙规则 (Linux iptables/nftables, Windows USP filter)
 - `client/internal/v2ray/tun_*.go` - 各平台 TUN 接口实现
 - `client/cmd/debug_*.go` - 平台相关调试命令
+- `client/cmd/update.go` - Linux 自动更新（Windows/Darwin 使用 `update_supported.go`）
 - `client/server/state_*.go` - 平台相关状态管理
+
+## systemd 相关
+
+- `service install` 生成的 unit 文件自动包含 `HOME` 环境变量
+- 这确保 daemon 中 `os.UserHomeDir()` 正常工作（systemd 默认不设 HOME）
+- 修改 service 配置后需要重新 `service uninstall && service install`

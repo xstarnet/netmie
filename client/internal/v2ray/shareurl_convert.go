@@ -15,6 +15,18 @@ const DefaultInboundPort = 10808
 // ConvertToXrayJSON converts a ProfileItem to a complete xray-core JSON config.
 // The result includes one inbound (HTTP proxy) and one outbound (the proxy server).
 func ConvertToXrayJSON(p *ProfileItem, listenHost string, listenPort int) ([]byte, error) {
+	return ConvertMultiToXrayJSON([]*ProfileItem{p}, listenHost, listenPort)
+}
+
+// ConvertMultiToXrayJSON converts multiple ProfileItems to a complete xray-core JSON config.
+// When given a single ProfileItem, the outbound is tagged "proxy" with simple routing.
+// When given multiple ProfileItems, each gets a unique tag ("proxy-0", "proxy-1", ...)
+// and a balancer with leastPing strategy + observatory is configured for automatic
+// best-node selection and failover.
+func ConvertMultiToXrayJSON(items []*ProfileItem, listenHost string, listenPort int) ([]byte, error) {
+	if len(items) == 0 {
+		return nil, fmt.Errorf("no profile items provided")
+	}
 	if listenHost == "" {
 		listenHost = DefaultInboundHost
 	}
@@ -22,14 +34,44 @@ func ConvertToXrayJSON(p *ProfileItem, listenHost string, listenPort int) ([]byt
 		listenPort = DefaultInboundPort
 	}
 
-	outbound, err := buildOutbound(p)
-	if err != nil {
-		return nil, fmt.Errorf("failed to build outbound: %w", err)
+	// Build outbounds
+	var outbounds []interface{}
+	singleMode := len(items) == 1
+
+	for i, p := range items {
+		outbound, err := buildOutbound(p)
+		if err != nil {
+			return nil, fmt.Errorf("failed to build outbound [%d] %s: %w", i, p.Remarks, err)
+		}
+		if singleMode {
+			outbound["tag"] = "proxy"
+		} else {
+			outbound["tag"] = fmt.Sprintf("proxy-%d", i)
+		}
+		outbounds = append(outbounds, outbound)
+	}
+
+	// Add utility outbounds
+	outbounds = append(outbounds,
+		map[string]interface{}{
+			"tag":      "direct",
+			"protocol": "freedom",
+		},
+		map[string]interface{}{
+			"tag":      "block",
+			"protocol": "blackhole",
+		},
+	)
+
+	// Use "info" level for multi-node mode so observatory/balancer activity is visible
+	logLevel := "warning"
+	if !singleMode {
+		logLevel = "info"
 	}
 
 	config := map[string]interface{}{
 		"log": map[string]interface{}{
-			"loglevel": "warning",
+			"loglevel": logLevel,
 		},
 		"inbounds": []map[string]interface{}{
 			{
@@ -39,18 +81,14 @@ func ConvertToXrayJSON(p *ProfileItem, listenHost string, listenPort int) ([]byt
 				"protocol": "http",
 			},
 		},
-		"outbounds": []interface{}{
-			outbound,
-			map[string]interface{}{
-				"tag":      "direct",
-				"protocol": "freedom",
-			},
-			map[string]interface{}{
-				"tag":      "block",
-				"protocol": "blackhole",
-			},
-		},
-		"routing": buildDefaultRouting(),
+		"outbounds": outbounds,
+	}
+
+	if singleMode {
+		config["routing"] = buildDefaultRouting()
+	} else {
+		config["routing"] = buildBalancerRouting()
+		config["observatory"] = buildObservatory()
 	}
 
 	return json.MarshalIndent(config, "", "  ")
@@ -428,5 +466,64 @@ func buildDefaultRouting() map[string]interface{} {
 			},
 			// Everything else → proxy (implicit: unmatched traffic goes to first outbound)
 		},
+	}
+}
+
+// buildBalancerRouting generates routing rules with a balancer for multi-outbound configs.
+// The balancer selects among all "proxy-*" outbounds using leastPing strategy.
+func buildBalancerRouting() map[string]interface{} {
+	return map[string]interface{}{
+		"domainStrategy": "IPIfNonMatch",
+		"rules": []map[string]interface{}{
+			// Block common ad/tracking domains
+			{
+				"type":        "field",
+				"domain":      []string{"geosite:category-ads-all"},
+				"outboundTag": "block",
+			},
+			// China domains → direct
+			{
+				"type":        "field",
+				"domain":      []string{"geosite:cn"},
+				"outboundTag": "direct",
+			},
+			// China IPs → direct
+			{
+				"type":        "field",
+				"ip":          []string{"geoip:cn"},
+				"outboundTag": "direct",
+			},
+			// Private/LAN IPs → direct
+			{
+				"type":        "field",
+				"ip":          []string{"geoip:private"},
+				"outboundTag": "direct",
+			},
+			// Everything else → balancer (auto-select best proxy node)
+			{
+				"type":        "field",
+				"network":     "tcp,udp",
+				"balancerTag": "proxy-balancer",
+			},
+		},
+		"balancers": []map[string]interface{}{
+			{
+				"tag":      "proxy-balancer",
+				"selector": []string{"proxy-"},
+				"strategy": map[string]interface{}{
+					"type": "leastPing",
+				},
+			},
+		},
+	}
+}
+
+// buildObservatory generates observatory config for health-checking proxy outbounds.
+// It periodically probes each proxy-* outbound and feeds latency data to the balancer.
+func buildObservatory() map[string]interface{} {
+	return map[string]interface{}{
+		"subjectSelector": []string{"proxy-"},
+		"probeURL":        "https://www.google.com/generate_204",
+		"probeInterval":   "1m",
 	}
 }

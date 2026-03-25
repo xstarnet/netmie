@@ -3,7 +3,6 @@ package v2ray
 import (
 	"encoding/json"
 	"fmt"
-	"math/rand"
 	"strconv"
 	"strings"
 )
@@ -126,9 +125,10 @@ func hasGeoReference(rule map[string]interface{}) bool {
 	return false
 }
 
-// fixDuplicateOutboundTags deduplicates outbounds with the same tag.
+// fixDuplicateOutboundTags deduplicates outbounds with the same tag by renaming them.
 // xray-core requires unique tags (unlike v2fly which allows duplicates for load balancing).
-// We randomly pick one among duplicates so each connection uses a different node.
+// Duplicates are renamed to "tag-0", "tag-1", etc. and a balancer + observatory are added
+// so that xray-core can load-balance across all renamed outbounds automatically.
 func fixDuplicateOutboundTags(config map[string]interface{}) {
 	outbounds, ok := config["outbounds"].([]interface{})
 	if !ok {
@@ -157,21 +157,108 @@ func fixDuplicateOutboundTags(config map[string]interface{}) {
 		tagGroups[tag] = append(tagGroups[tag], ob)
 	}
 
-	// Build result: for each tag, randomly pick one if there are duplicates
+	// Build result: rename duplicates with index suffix
 	var result []interface{}
+	var balancerSelectors []string // tags that need balancing
+	hasDuplicates := false
+
 	for _, tag := range tagOrder {
 		group := tagGroups[tag]
 		if len(group) == 1 {
 			result = append(result, group[0])
 		} else if len(group) > 1 {
-			// Random pick
-			idx := rand.Intn(len(group))
-			result = append(result, group[idx])
+			hasDuplicates = true
+			// Rename each duplicate: "proxy" → "proxy-0", "proxy-1", ...
+			for i, ob := range group {
+				if m, ok := ob.(map[string]interface{}); ok {
+					newTag := fmt.Sprintf("%s-%d", tag, i)
+					m["tag"] = newTag
+				}
+				result = append(result, ob)
+			}
+			balancerSelectors = append(balancerSelectors, fmt.Sprintf("%s-", tag))
 		}
 	}
 	result = append(result, untagged...)
-
 	config["outbounds"] = result
+
+	// If there were duplicates, add balancer and observatory for load balancing
+	if hasDuplicates && len(balancerSelectors) > 0 {
+		addBalancerForDuplicates(config, balancerSelectors)
+	}
+}
+
+// addBalancerForDuplicates adds balancer routing and observatory for renamed duplicate outbounds.
+func addBalancerForDuplicates(config map[string]interface{}, selectors []string) {
+	// Build balancers
+	var balancers []interface{}
+	for _, sel := range selectors {
+		balancerTag := sel + "balancer"
+		balancers = append(balancers, map[string]interface{}{
+			"tag":      balancerTag,
+			"selector": []string{sel},
+			"strategy": map[string]interface{}{
+				"type": "leastPing",
+			},
+		})
+	}
+
+	// Update routing: add balancers and convert matching outboundTag rules to balancerTag
+	routing, _ := config["routing"].(map[string]interface{})
+	if routing == nil {
+		routing = map[string]interface{}{
+			"domainStrategy": "IPIfNonMatch",
+		}
+	}
+
+	// Add balancers to routing
+	routing["balancers"] = balancers
+
+	// For each selector prefix (e.g. "proxy-"), find routing rules that pointed to the
+	// original tag (e.g. "proxy") and convert them to use the balancerTag instead.
+	rules, _ := routing["rules"].([]interface{})
+	for _, sel := range selectors {
+		originalTag := strings.TrimSuffix(sel, "-")
+		balancerTag := sel + "balancer"
+		converted := false
+		for _, r := range rules {
+			rule, ok := r.(map[string]interface{})
+			if !ok {
+				continue
+			}
+			if outTag, ok := rule["outboundTag"].(string); ok && outTag == originalTag {
+				delete(rule, "outboundTag")
+				rule["balancerTag"] = balancerTag
+				converted = true
+			}
+		}
+		// If no existing rule was converted, add a catch-all rule for this balancer
+		if !converted {
+			rules = append(rules, map[string]interface{}{
+				"type":        "field",
+				"network":     "tcp,udp",
+				"balancerTag": balancerTag,
+			})
+		}
+	}
+	routing["rules"] = rules
+
+	config["routing"] = routing
+
+	// Add observatory for health checking
+	config["observatory"] = map[string]interface{}{
+		"subjectSelector": selectors,
+		"probeURL":        "https://www.google.com/generate_204",
+		"probeInterval":   "1m",
+	}
+
+	// Set log level to "info" so observatory/balancer activity is visible
+	logCfg, _ := config["log"].(map[string]interface{})
+	if logCfg == nil {
+		logCfg = map[string]interface{}{}
+	}
+	logCfg["loglevel"] = "info"
+	config["log"] = logCfg
 }
 
 // ensureInbounds adds a default HTTP proxy inbound if none exist.
@@ -243,4 +330,88 @@ func fixPortField(m map[string]interface{}, key string) {
 			m[key] = int(v)
 		}
 	}
+}
+
+// InjectLogPath sets xray-core's error log to the given file path in the config JSON.
+func InjectLogPath(configJSON []byte, logPath string) ([]byte, error) {
+	var config map[string]interface{}
+	if err := json.Unmarshal(configJSON, &config); err != nil {
+		return configJSON, err
+	}
+
+	logCfg, _ := config["log"].(map[string]interface{})
+	if logCfg == nil {
+		logCfg = map[string]interface{}{}
+	}
+	// Use a separate file for xray-core logs to avoid fd conflicts with logrus
+	xrayLogPath := strings.TrimSuffix(logPath, ".log") + "-xray.log"
+	logCfg["error"] = xrayLogPath
+	logCfg["access"] = xrayLogPath
+	config["log"] = logCfg
+
+	return json.Marshal(config)
+}
+
+// EnsureGeoRoutingRules ensures geo-based routing rules exist in the config.
+// Adds CN direct, ads block, private IP direct rules before any existing catch-all rule.
+// This is called when geo data is available and proxyAll is false.
+func EnsureGeoRoutingRules(configJSON []byte) ([]byte, error) {
+	var config map[string]interface{}
+	if err := json.Unmarshal(configJSON, &config); err != nil {
+		return configJSON, err
+	}
+
+	routing, _ := config["routing"].(map[string]interface{})
+	if routing == nil {
+		routing = map[string]interface{}{
+			"domainStrategy": "IPIfNonMatch",
+		}
+	}
+	if _, ok := routing["domainStrategy"]; !ok {
+		routing["domainStrategy"] = "IPIfNonMatch"
+	}
+
+	rules, _ := routing["rules"].([]interface{})
+
+	// Check if geo rules already exist
+	for _, r := range rules {
+		rule, ok := r.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		if hasGeoReference(rule) {
+			return configJSON, nil
+		}
+	}
+
+	// Build geo rules to prepend (order matters: block → CN direct → private direct)
+	geoRules := []interface{}{
+		map[string]interface{}{
+			"type":        "field",
+			"domain":      []interface{}{"geosite:category-ads-all"},
+			"outboundTag": "block",
+		},
+		map[string]interface{}{
+			"type":        "field",
+			"domain":      []interface{}{"geosite:cn"},
+			"outboundTag": "direct",
+		},
+		map[string]interface{}{
+			"type":        "field",
+			"ip":          []interface{}{"geoip:cn"},
+			"outboundTag": "direct",
+		},
+		map[string]interface{}{
+			"type":        "field",
+			"ip":          []interface{}{"geoip:private"},
+			"outboundTag": "direct",
+		},
+	}
+
+	// Prepend geo rules before existing rules (catch-all balancer rule should be last)
+	rules = append(geoRules, rules...)
+	routing["rules"] = rules
+	config["routing"] = routing
+
+	return json.Marshal(config)
 }

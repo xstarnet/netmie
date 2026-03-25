@@ -86,6 +86,7 @@ type Client struct {
 	currentConnection internal.ConnectionType
 	v2rayEngine       *v2ray.Engine
 	v2rayConfigPath   string
+	v2rayProxyAll     bool // true = all traffic via proxy, false = geo-based split routing
 
 	// Subscription cache (for node selection after FetchV2RaySubscription)
 	subscriptionItems []*v2ray.ProfileItem
@@ -686,6 +687,17 @@ func (c *Client) disconnectNetBirdInternal() error {
 	return nil
 }
 
+// SetV2RayProxyAll controls whether all traffic goes through the proxy.
+// When true, geo-based routing rules are stripped (all traffic uses proxy).
+// When false, geo routing rules are preserved (CN direct, others proxy).
+// Must be called before ConnectV2Ray/ConnectV2RayAuto.
+func (c *Client) SetV2RayProxyAll(proxyAll bool) {
+	c.connectionMutex.Lock()
+	defer c.connectionMutex.Unlock()
+	c.v2rayProxyAll = proxyAll
+	log.Infof("V2Ray proxyAll set to %v", proxyAll)
+}
+
 // connectV2RayInternal connects V2Ray (internal, no lock)
 func (c *Client) connectV2RayInternal() error {
 	if c.v2rayConfigPath == "" {
@@ -696,9 +708,17 @@ func (c *Client) connectV2RayInternal() error {
 		return fmt.Errorf("V2Ray config file not found: %s", c.v2rayConfigPath)
 	}
 
-	// Use the config file's directory for geo data (iOS container-friendly)
-	geoDataDir := filepath.Dir(c.v2rayConfigPath)
-	c.v2rayEngine = v2ray.NewEngineWithGeoDir(c.v2rayConfigPath, v2ray.ModeProxy, geoDataDir)
+	// Initialize shared log file so Go + xray-core logs are captured
+	logPath := filepath.Join(filepath.Dir(c.v2rayConfigPath), "netmie.log")
+	if err := InitSharedLog(logPath); err != nil {
+		log.Warnf("Failed to init shared log: %v", err)
+	}
+
+	// iOS: no geo data (too large for Network Extension memory limit).
+	// Always proxy all traffic through balancer; no geo-based split routing.
+	c.v2rayEngine = v2ray.NewEngineWithMode(c.v2rayConfigPath, v2ray.ModeProxy)
+	c.v2rayEngine.SetProxyAll(true)
+	c.v2rayEngine.SetLogFilePath(logPath)
 
 	ctx := context.Background()
 	if err := c.v2rayEngine.Start(ctx); err != nil {
@@ -710,7 +730,7 @@ func (c *Client) connectV2RayInternal() error {
 	}
 
 	c.currentConnection = internal.ConnectionTypeV2Ray
-	log.Info("V2Ray connected successfully")
+	log.Infof("V2Ray connected successfully (proxyAll=%v)", c.v2rayProxyAll)
 	return nil
 }
 

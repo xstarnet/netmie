@@ -3,6 +3,7 @@ package cmd
 import (
 	"fmt"
 
+	log "github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 
 	"github.com/netbirdio/netbird/client/internal/v2ray"
@@ -27,8 +28,24 @@ var vupCmd = &cobra.Command{
 
 		client := proto.NewDaemonServiceClient(conn)
 
+		// Build VUp request from store
+		req := &proto.VUpRequest{
+			RouteMode: "auto",
+		}
+		if store, storeErr := loadVConfigStore(); storeErr == nil {
+			req.RouteMode = store.RouteMode
+			if entry := store.GetActive(); entry != nil {
+				req.ConfigSourceURL = entry.URL
+				req.ConfigSourceType = entry.Type
+				req.InboundHost = store.Host
+				req.InboundPort = int32(store.Port)
+			}
+		} else {
+			log.Debugf("Could not load vconfig store: %v", storeErr)
+		}
+
 		// Call VUp RPC
-		resp, err := client.VUp(cmd.Context(), &proto.VUpRequest{})
+		resp, err := client.VUp(cmd.Context(), req)
 		if err != nil {
 			return fmt.Errorf("failed to start V2Ray: %v", err)
 		}
