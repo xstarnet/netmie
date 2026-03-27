@@ -30,7 +30,13 @@ var vconfigRouteCmd = &cobra.Command{
 
 		// If there's an active entry, regenerate and apply config
 		if entry := store.GetActive(); entry != nil {
-			fullConfig, err := generateConfigFromEntry(cmd, entry, store.Host, store.Port)
+			port, err := effectiveEntryPort(store, store.ActiveIndex)
+			if err != nil {
+				_ = store.Save()
+				return err
+			}
+
+			fullConfig, err := generateConfigFromEntry(cmd, entry, store.Host, port)
 			if err != nil {
 				_ = store.Save()
 				return fmt.Errorf("failed to generate config: %w", err)

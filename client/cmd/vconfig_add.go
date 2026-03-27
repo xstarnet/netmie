@@ -64,7 +64,12 @@ For subscription URLs, use --node to select a specific node or --all for balance
 			return store.Save()
 		}
 
-		fullConfig, err := generateConfigFromEntry(cmd, entry, store.Host, store.Port)
+		port, portErr := effectiveEntryPort(store, store.ActiveIndex)
+		if portErr != nil {
+			_ = store.Save()
+			return portErr
+		}
+		fullConfig, err := generateConfigFromEntry(cmd, entry, store.Host, port)
 		if err != nil {
 			// Save store even if config generation fails
 			_ = store.Save()

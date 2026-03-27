@@ -19,6 +19,7 @@ var vconfigCmd = &cobra.Command{
   vconfig ls                 List all saved URLs
   vconfig use <index>        Switch to a URL by index
   vconfig remove <index>     Remove a URL by index
+  vconfig port <index> <p>   Set inbound proxy port for a URL
   vconfig route <auto|all>   Set routing mode (auto=split, all=proxy all)
   vconfig geo update         Update geo data (geoip/geosite)`,
 }
@@ -26,6 +27,10 @@ var vconfigCmd = &cobra.Command{
 // loadVConfigStore loads the store from the default path.
 func loadVConfigStore() (*v2ray.VConfigStore, error) {
 	return v2ray.LoadStore(v2ray.DefaultStorePath())
+}
+
+func effectiveEntryPort(store *v2ray.VConfigStore, index int) (int, error) {
+	return store.EffectivePort(index)
 }
 
 // applyConfig writes config to temp file and sends to daemon via gRPC.

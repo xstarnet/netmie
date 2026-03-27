@@ -32,7 +32,12 @@ var vconfigUseCmd = &cobra.Command{
 		entry := store.GetActive()
 		cmd.Printf("Switching to [%d]: %s\n", index, entry.Remarks)
 
-		fullConfig, err := generateConfigFromEntry(cmd, entry, store.Host, store.Port)
+		port, err := effectiveEntryPort(store, index)
+		if err != nil {
+			return err
+		}
+
+		fullConfig, err := generateConfigFromEntry(cmd, entry, store.Host, port)
 		if err != nil {
 			return fmt.Errorf("failed to generate config: %w", err)
 		}
