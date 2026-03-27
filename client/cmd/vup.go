@@ -35,10 +35,14 @@ var vupCmd = &cobra.Command{
 		if store, storeErr := loadVConfigStore(); storeErr == nil {
 			req.RouteMode = store.RouteMode
 			if entry := store.GetActive(); entry != nil {
+				port, err := effectiveEntryPort(store, store.ActiveIndex)
+				if err != nil {
+					return err
+				}
 				req.ConfigSourceURL = entry.URL
 				req.ConfigSourceType = entry.Type
 				req.InboundHost = store.Host
-				req.InboundPort = int32(store.Port)
+				req.InboundPort = int32(port)
 			}
 		} else {
 			log.Debugf("Could not load vconfig store: %v", storeErr)

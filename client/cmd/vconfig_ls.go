@@ -28,6 +28,11 @@ var vconfigLsCmd = &cobra.Command{
 				marker = "* "
 			}
 
+			port, err := effectiveEntryPort(store, i)
+			if err != nil {
+				return err
+			}
+
 			typeLabel := entry.Type
 			extra := ""
 			if entry.Type == "subscription" {
@@ -38,11 +43,16 @@ var vconfigLsCmd = &cobra.Command{
 				}
 			}
 
-			cmd.Printf("%s[%d] %-5s %s%s\n", marker, i, typeLabel, entry.Remarks, extra)
+			portLabel := fmt.Sprintf("port=%d", port)
+			if entry.Port == 0 {
+				portLabel += " (global)"
+			}
+
+			cmd.Printf("%s[%d] %-12s %s%s [%s]\n", marker, i, typeLabel, entry.Remarks, extra, portLabel)
 		}
 
 		cmd.Printf("\nRoute: %s\n", store.RouteMode)
-		cmd.Printf("Proxy: %s:%d\n", store.Host, store.Port)
+		cmd.Printf("Global proxy default: %s:%d\n", store.Host, store.Port)
 		return nil
 	},
 }

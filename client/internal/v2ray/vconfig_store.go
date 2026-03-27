@@ -11,11 +11,12 @@ import (
 // URLEntry represents a saved proxy URL entry.
 type URLEntry struct {
 	URL       string    `json:"url"`
-	Type      string    `json:"type"`      // "share", "subscription", "encrypted"
-	Remarks   string    `json:"remarks"`   // display name
+	Type      string    `json:"type"`    // "share", "subscription", "encrypted"
+	Remarks   string    `json:"remarks"` // display name
 	AddedAt   time.Time `json:"added_at"`
 	NodeIndex int       `json:"node_index,omitempty"` // for subscription: which node
 	AllNodes  bool      `json:"all_nodes,omitempty"`  // for subscription: use all nodes with balancer
+	Port      int       `json:"port,omitempty"`       // optional inbound HTTP proxy port override
 }
 
 // VConfigStore manages the persistent URL list and settings.
@@ -160,6 +161,35 @@ func (s *VConfigStore) SetRouteMode(mode string) error {
 	}
 	s.RouteMode = mode
 	return nil
+}
+
+// SetEntryPort sets the inbound proxy port for a specific URL entry.
+func (s *VConfigStore) SetEntryPort(index int, port int) error {
+	if index < 0 || index >= len(s.URLs) {
+		return fmt.Errorf("index %d out of range (0-%d)", index, len(s.URLs)-1)
+	}
+	if port < 1 || port > 65535 {
+		return fmt.Errorf("invalid port %d, must be between 1 and 65535", port)
+	}
+
+	s.URLs[index].Port = port
+	return nil
+}
+
+// EffectivePort returns the effective inbound port for a URL entry.
+// It falls back to the store-level port when the entry has no override.
+func (s *VConfigStore) EffectivePort(index int) (int, error) {
+	if index < 0 || index >= len(s.URLs) {
+		return 0, fmt.Errorf("index %d out of range (0-%d)", index, len(s.URLs)-1)
+	}
+
+	if s.URLs[index].Port > 0 {
+		return s.URLs[index].Port, nil
+	}
+	if s.Port > 0 {
+		return s.Port, nil
+	}
+	return DefaultInboundPort, nil
 }
 
 // IsEmpty returns true if the store has no URLs.
