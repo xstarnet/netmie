@@ -4,7 +4,8 @@ package NetmieSDK
 
 import (
 	"fmt"
-	"os"
+	"github.com/netbirdio/netbird/client/internal/v2ray"
+	"gopkg.in/natefinch/lumberjack.v2"
 	"sync"
 	"time"
 
@@ -12,7 +13,7 @@ import (
 )
 
 var (
-	sharedLogFile *os.File
+	sharedLogFile *lumberjack.Logger
 	sharedLogMu   sync.Mutex
 )
 
@@ -22,15 +23,23 @@ func InitSharedLog(filePath string) error {
 	sharedLogMu.Lock()
 	defer sharedLogMu.Unlock()
 
-	f, err := os.OpenFile(filePath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
-	if err != nil {
-		return fmt.Errorf("open log file: %w", err)
+	if sharedLogFile != nil && sharedLogFile.Filename == filePath {
+		return nil
 	}
+	if err := v2ray.TrimMobileLog(filePath); err != nil {
+		return fmt.Errorf("准备共享日志：%w", err)
+	}
+	f := &lumberjack.Logger{Filename: filePath, MaxSize: 2, MaxBackups: 1, MaxAge: 7}
+
+	previous := sharedLogFile
 	sharedLogFile = f
 
 	// Direct logrus to the shared file
 	log.SetOutput(f)
-	log.SetLevel(log.DebugLevel)
+	if previous != nil {
+		_ = previous.Close()
+	}
+	log.SetLevel(log.InfoLevel)
 
 	log.Info("shared log initialized")
 	return nil

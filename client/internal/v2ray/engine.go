@@ -48,6 +48,8 @@ const (
 
 // Engine represents the V2Ray engine
 type Engine struct {
+	mobileTunnel *MobileTunnel
+
 	mu            sync.RWMutex
 	status        EngineStatus
 	mode          EngineMode
@@ -57,6 +59,7 @@ type Engine struct {
 	xrayWrapper   *XrayWrapper
 	geoDataDir    string // directory for geoip.dat/geosite.dat (empty = default)
 	proxyAll      bool   // true = all traffic via proxy (strip geo routing rules)
+	mobileRouting bool   // explicit CN-only policy; no automatic geo downloads
 	logFilePath   string // if set, xray-core error/access logs go to this file
 	ctx           context.Context
 	cancel        context.CancelFunc
@@ -101,6 +104,13 @@ func (e *Engine) SetProxyAll(proxyAll bool) {
 	e.proxyAll = proxyAll
 }
 
+// SetMobileRouting enables the app-owned CN-only routing policy before Start.
+func (e *Engine) SetMobileRouting(enabled bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.mobileRouting = enabled
+}
+
 // SetLogFilePath sets the file path for xray-core error/access logs.
 // Must be called before Start().
 func (e *Engine) SetLogFilePath(path string) {
@@ -127,6 +137,11 @@ func (e *Engine) Start(ctx context.Context) error {
 	// Check geo data availability (do NOT download here — no network yet)
 	geoManager := NewGeoDataManager(GeoDataConfig{DataDir: e.geoDataDir})
 	geoAvailable := geoManager.IsAvailable()
+	if e.mobileRouting && !e.proxyAll && (e.geoDataDir == "" || !geoAvailable) {
+		e.status = StatusStopped
+		e.cancel()
+		return fmt.Errorf("smart routing rules are unavailable; reopen the app to prepare them")
+	}
 	if geoAvailable {
 		// Tell xray-core where to find geoip.dat and geosite.dat
 		os.Setenv("XRAY_LOCATION_ASSET", geoManager.GetDataDir())
@@ -142,9 +157,11 @@ func (e *Engine) Start(ctx context.Context) error {
 	}
 
 	// Check if ports are available
-	if err := e.checkPortsAvailable(); err != nil {
-		e.status = StatusStopped
-		return fmt.Errorf("port check failed: %w", err)
+	if e.mobileTunnel == nil {
+		if err := e.checkPortsAvailable(); err != nil {
+			e.status = StatusStopped
+			return fmt.Errorf("port check failed: %w", err)
+		}
 	}
 
 	// Only create TUN and routes in TUN mode
@@ -171,7 +188,19 @@ func (e *Engine) Start(ctx context.Context) error {
 	}
 
 	rawJSON := e.configManager.GetRawJSON()
-	if !geoAvailable || e.proxyAll {
+	if e.mobileRouting {
+		var err error
+		if e.mobileTunnel != nil {
+			rawJSON, err = BuildMobileTunnelRouting(rawJSON, e.proxyAll)
+		} else {
+			rawJSON, err = BuildMobileRouting(rawJSON, e.proxyAll)
+		}
+		if err != nil {
+			e.status = StatusStopped
+			e.cancel()
+			return fmt.Errorf("configure mobile routing: %w", err)
+		}
+	} else if !geoAvailable || e.proxyAll {
 		// Strip geo routing rules if geo data unavailable or user wants all traffic via proxy
 		if e.proxyAll {
 			log.Info("ProxyAll mode: stripping geo routing rules, all traffic will use proxy")
@@ -194,7 +223,7 @@ func (e *Engine) Start(ctx context.Context) error {
 	}
 
 	// Inject xray-core log file path if set
-	if e.logFilePath != "" {
+	if e.logFilePath != "" && e.mobileTunnel == nil {
 		injected, err := InjectLogPath(rawJSON, e.logFilePath)
 		if err != nil {
 			log.Warnf("Failed to inject log path: %v", err)
@@ -203,8 +232,18 @@ func (e *Engine) Start(ctx context.Context) error {
 		}
 	}
 
+	if e.logFilePath != "" && e.mobileTunnel != nil {
+		injected, err := injectMobileLog(rawJSON, e.logFilePath)
+		if err != nil {
+			log.Warn("无法打开受限的 Xray 日志")
+		} else {
+			rawJSON = injected
+		}
+	}
+
 	// Start xray-core with raw JSON (preserves all config fields like realitySettings, grpcSettings, etc.)
 	e.xrayWrapper = NewXrayWrapper(rawJSON)
+	e.xrayWrapper.mobile = e.mobileTunnel
 	if err := e.xrayWrapper.Start(e.ctx); err != nil {
 		if e.mode == ModeTUN {
 			_ = e.routeManager.Cleanup()
@@ -219,7 +258,7 @@ func (e *Engine) Start(ctx context.Context) error {
 
 	// After successful start, download geo data in background via the proxy
 	// Skip if proxyAll is set (geo data not needed) or geoDataDir is empty (e.g. iOS)
-	if !e.proxyAll && e.geoDataDir != "" && (!geoAvailable || geoManager.NeedsUpdate()) {
+	if !e.mobileRouting && !e.proxyAll && e.geoDataDir != "" && (!geoAvailable || geoManager.NeedsUpdate()) {
 		go e.downloadGeoViaProxy(geoManager)
 	}
 

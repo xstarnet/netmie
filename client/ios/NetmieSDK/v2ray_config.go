@@ -16,25 +16,36 @@ import (
 // encryptedConfig is a base64-encoded AES-256-GCM encrypted string.
 // The decrypted JSON is written to the v2ray config file.
 func (c *Client) SetV2RayConfig(encryptedConfig string) error {
+	initV2RayMemory()
+	fixed, err := decryptV2RayConfig(encryptedConfig)
+	if err != nil {
+		return err
+	}
+	c.connectionMutex.Lock()
+	defer c.connectionMutex.Unlock()
+	return c.setV2RayConfigFromJSON(fixed)
+}
+
+func decryptV2RayConfig(encryptedConfig string) ([]byte, error) {
 	key := crypt.GetEmbeddedKey()
 	if key == "" {
-		return fmt.Errorf("encryption key is empty")
+		return nil, fmt.Errorf("encryption key is empty")
 	}
 
 	cipher, err := crypt.NewFieldEncrypt(key)
 	if err != nil {
-		return fmt.Errorf("failed to initialize cipher: %w", err)
+		return nil, fmt.Errorf("failed to initialize cipher: %w", err)
 	}
 
 	decrypted, err := cipher.Decrypt(encryptedConfig)
 	if err != nil {
-		return fmt.Errorf("failed to decrypt config: %w", err)
+		return nil, fmt.Errorf("failed to decrypt config: %w", err)
 	}
 
 	// Fix common type issues (e.g., port as string "443" instead of number 443)
 	fixed, err := v2ray.FixConfigJSON([]byte(decrypted))
 	if err != nil {
-		return fmt.Errorf("failed to fix config JSON: %w", err)
+		return nil, fmt.Errorf("failed to fix config JSON: %w", err)
 	}
 
 	// Validate V2Ray config structure
@@ -42,19 +53,26 @@ func (c *Client) SetV2RayConfig(encryptedConfig string) error {
 		Outbounds []json.RawMessage `json:"outbounds"`
 	}
 	if err := json.Unmarshal(fixed, &config); err != nil {
-		return fmt.Errorf("invalid decrypted JSON: %w", err)
+		return nil, fmt.Errorf("invalid decrypted JSON: %w", err)
 	}
 	if len(config.Outbounds) == 0 {
-		return fmt.Errorf("invalid V2Ray config: no outbounds defined")
+		return nil, fmt.Errorf("invalid V2Ray config: no outbounds defined")
 	}
 
-	return c.setV2RayConfigFromJSON(fixed)
+	return fixed, nil
 }
 
 // SetV2RayConfigPath sets a custom V2Ray configuration path
 // This should be called with the app's container directory or App Group container path
 func (c *Client) SetV2RayConfigPath(containerDir string) {
 	c.v2rayConfigPath = filepath.Join(containerDir, "v2ray-config.json")
+}
+
+// SetV2RayGeoDataPath selects the immutable CN rule snapshot prepared by the app.
+func (c *Client) SetV2RayGeoDataPath(directory string) {
+	c.connectionMutex.Lock()
+	defer c.connectionMutex.Unlock()
+	c.v2rayGeoDataPath = directory
 }
 
 // GetV2RayConfig gets the V2Ray configuration
@@ -183,10 +201,13 @@ func (c *Client) setV2RayConfigFromJSON(configJSON []byte) error {
 		return fmt.Errorf("failed to create config directory: %w", err)
 	}
 
-	if err := os.WriteFile(configPath, configJSON, 0600); err != nil {
+	if err := os.WriteFile(configPath+".pending", configJSON, 0600); err != nil {
 		return fmt.Errorf("failed to write config file: %w", err)
 	}
 
+	if err := os.Rename(configPath+".pending", configPath); err != nil {
+		return err
+	}
 	c.v2rayConfigPath = configPath
 	return nil
 }

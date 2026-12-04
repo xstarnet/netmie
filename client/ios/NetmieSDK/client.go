@@ -82,11 +82,15 @@ type Client struct {
 	preloadedConfig *profilemanager.Config
 
 	// Connection management
-	connectionMutex   sync.Mutex
-	currentConnection internal.ConnectionType
-	v2rayEngine       *v2ray.Engine
-	v2rayConfigPath   string
-	v2rayProxyAll     bool // true = all traffic via proxy, false = geo-based split routing
+	connectionMutex    sync.Mutex
+	currentConnection  internal.ConnectionType
+	v2rayEngine        *v2ray.Engine
+	subscriptionCancel context.CancelFunc
+	v2rayConfigPath    string
+	v2rayGeoDataPath   string
+	v2rayTunnelFD      int
+	v2rayEgress        *v2ray.MobileEgress
+	v2rayProxyAll      bool // true = all traffic via proxy, false = geo-based split routing
 
 	// Subscription cache (for node selection after FetchV2RaySubscription)
 	subscriptionItems []*v2ray.ProfileItem
@@ -98,6 +102,8 @@ func NewClient(cfgFile, stateFile, deviceName string, osVersion string, osName s
 		cfgFile:               cfgFile,
 		stateFile:             stateFile,
 		deviceName:            deviceName,
+		v2rayProxyAll:         true,
+		v2rayEgress:           v2ray.NewMobileEgress(),
 		osName:                osName,
 		osVersion:             osVersion,
 		recorder:              peer.NewRecorder(""),
@@ -183,6 +189,16 @@ func (c *Client) Run(fd int32, interfaceName string, envList *EnvList) error {
 
 // Stop the internal client and free the resources
 func (c *Client) Stop() {
+	c.connectionMutex.Lock()
+	if c.subscriptionCancel != nil {
+		c.subscriptionCancel()
+		c.subscriptionCancel = nil
+	}
+	c.connectionMutex.Unlock()
+	c.stopNetBird()
+}
+
+func (c *Client) stopNetBird() {
 	c.ctxCancelLock.Lock()
 	defer c.ctxCancelLock.Unlock()
 	if c.ctxCancel == nil {
@@ -628,6 +644,10 @@ func (c *Client) ConnectV2RayAuto() error {
 func (c *Client) Disconnect() error {
 	c.connectionMutex.Lock()
 	defer c.connectionMutex.Unlock()
+	if c.subscriptionCancel != nil {
+		c.subscriptionCancel()
+		c.subscriptionCancel = nil
+	}
 
 	switch c.currentConnection {
 	case internal.ConnectionTypeNetBird:
@@ -678,8 +698,8 @@ func (c *Client) GetConnectionStatus() string {
 
 // disconnectNetBirdInternal disconnects NetBird (internal, no lock)
 func (c *Client) disconnectNetBirdInternal() error {
-	// Use the existing Stop() method for graceful shutdown
-	c.Stop()
+	// 调用者已持有连接锁。
+	c.stopNetBird()
 
 	c.connectClient = nil
 	c.currentConnection = internal.ConnectionTypeNone
@@ -698,8 +718,21 @@ func (c *Client) SetV2RayProxyAll(proxyAll bool) {
 	log.Infof("V2Ray proxyAll set to %v", proxyAll)
 }
 
+// SetV2RayTunnelFD 注册由 Network Extension 持有的系统描述符。
+func (c *Client) SetV2RayTunnelFD(fd int32) {
+	c.connectionMutex.Lock()
+	defer c.connectionMutex.Unlock()
+	c.v2rayTunnelFD = int(fd)
+}
+
+// UpdateV2RayPhysicalPath 更新新建出站连接使用的物理接口。
+func (c *Client) UpdateV2RayPhysicalPath(name string, ipv4, ipv6 bool, nat64Prefix string) {
+	c.v2rayEgress.Update(name, ipv4, ipv6, nat64Prefix)
+}
+
 // connectV2RayInternal connects V2Ray (internal, no lock)
 func (c *Client) connectV2RayInternal() error {
+	initV2RayMemory()
 	if c.v2rayConfigPath == "" {
 		return fmt.Errorf("V2Ray config path not set")
 	}
@@ -714,11 +747,14 @@ func (c *Client) connectV2RayInternal() error {
 		log.Warnf("Failed to init shared log: %v", err)
 	}
 
-	// iOS: no geo data (too large for Network Extension memory limit).
-	// Always proxy all traffic through balancer; no geo-based split routing.
-	c.v2rayEngine = v2ray.NewEngineWithMode(c.v2rayConfigPath, v2ray.ModeProxy)
-	c.v2rayEngine.SetProxyAll(true)
+	c.v2rayEngine = v2ray.NewEngineWithGeoDir(c.v2rayConfigPath, v2ray.ModeProxy, c.v2rayGeoDataPath)
+	c.v2rayEngine.SetMobileRouting(true)
+	c.v2rayEngine.SetProxyAll(c.v2rayProxyAll)
 	c.v2rayEngine.SetLogFilePath(logPath)
+	if c.v2rayTunnelFD >= 3 {
+		c.v2rayEgress.Install()
+		c.v2rayEngine.SetMobileTunnel(&v2ray.MobileTunnel{FD: c.v2rayTunnelFD, ProxyAll: c.v2rayProxyAll, PhysicalDial: c.v2rayEgress.Dial, PathGeneration: c.v2rayEgress.Generation})
+	}
 
 	ctx := context.Background()
 	if err := c.v2rayEngine.Start(ctx); err != nil {
@@ -736,6 +772,13 @@ func (c *Client) connectV2RayInternal() error {
 
 // disconnectV2RayInternal disconnects V2Ray (internal, no lock)
 func (c *Client) disconnectV2RayInternal() error {
+	if c.v2rayTunnelFD >= 3 {
+		c.v2rayEgress.Update("", false, false, "")
+	}
+	if c.subscriptionCancel != nil {
+		c.subscriptionCancel()
+		c.subscriptionCancel = nil
+	}
 	var stopErr error
 	if c.v2rayEngine != nil {
 		if err := c.v2rayEngine.Stop(); err != nil {
