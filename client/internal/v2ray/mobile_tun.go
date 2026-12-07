@@ -16,6 +16,7 @@ import (
 
 	"github.com/miekg/dns"
 	"github.com/quic-go/quic-go"
+	log "github.com/sirupsen/logrus"
 	"github.com/xtls/xray-core/common/geodata"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
@@ -23,9 +24,12 @@ import (
 )
 
 const (
-	mobileForeignResolver  = "https://1.1.1.1/dns-query"
-	mobileDomesticResolver = "https://dns.alidns.com/dns-query"
-	mobileUDPBlock         = "xnet-udp-unavailable"
+	mobileUDPBlock = "xnet-udp-unavailable"
+)
+
+var (
+	mobileForeignResolvers  = []string{"https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query", "https://1.0.0.1/dns-query"}
+	mobileDomesticResolvers = []string{"https://dns.alidns.com/dns-query", "https://doh.pub/dns-query"}
 )
 
 type MobileTunnel struct {
@@ -33,6 +37,7 @@ type MobileTunnel struct {
 	ProxyAll       bool
 	PhysicalDial   func(context.Context, string, string) (net.Conn, error)
 	PathGeneration func() uint64
+	OnFatal        func(error)
 }
 
 func (e *Engine) SetMobileTunnel(tunnel *MobileTunnel) {
@@ -142,18 +147,20 @@ func mobileUDPCandidates(outbounds []any) []string {
 }
 
 type mobileRuntime struct {
-	ctx           context.Context
-	tunnel        *MobileTunnel
-	instance      *core.Instance
-	domains       geodata.DomainMatcher
-	direct, proxy *http.Transport
-	mu            sync.RWMutex
-	udp           map[string]time.Time
-	generation    uint64
-	candidates    []string
-	cache         map[string]dnsCacheEntry
-	probes        sync.WaitGroup
-	slots         chan struct{}
+	ctx               context.Context
+	tunnel            *MobileTunnel
+	instance          *core.Instance
+	domains           geodata.DomainMatcher
+	direct, proxy     *http.Transport
+	foreignResolvers  []string
+	domesticResolvers []string
+	mu                sync.RWMutex
+	udp               map[string]time.Time
+	generation        uint64
+	candidates        []string
+	cache             map[string]dnsCacheEntry
+	probes            sync.WaitGroup
+	slots             chan struct{}
 }
 
 type dnsCacheEntry struct {
@@ -163,7 +170,15 @@ type dnsCacheEntry struct {
 }
 
 func newMobileRuntime(ctx context.Context, tunnel *MobileTunnel, raw []byte) (*mobileRuntime, error) {
-	r := &mobileRuntime{ctx: ctx, tunnel: tunnel, udp: make(map[string]time.Time), cache: make(map[string]dnsCacheEntry), slots: make(chan struct{}, 16)}
+	r := &mobileRuntime{
+		ctx:               ctx,
+		tunnel:            tunnel,
+		foreignResolvers:  mobileForeignResolvers,
+		domesticResolvers: mobileDomesticResolvers,
+		udp:               make(map[string]time.Time),
+		cache:             make(map[string]dnsCacheEntry),
+		slots:             make(chan struct{}, 32),
+	}
 	if !tunnel.ProxyAll {
 		rules, err := geodata.ParseDomainRules([]string{"domain:miemie.tech", "geosite:cn"}, geodata.Domain_Substr)
 		if err != nil {
@@ -180,13 +195,22 @@ func newMobileRuntime(ctx context.Context, tunnel *MobileTunnel, raw []byte) (*m
 	}
 	r.candidates = mobileUDPCandidates(cfg.Outbounds)
 	r.direct = mobileHTTPTransport(tunnel.PhysicalDial)
-	r.proxy = mobileHTTPTransport(func(ctx context.Context, _ string, address string) (net.Conn, error) {
+	r.proxy = mobileHTTPTransport(func(dialCtx context.Context, _ string, address string) (net.Conn, error) {
 		dest, err := xnet.ParseDestination("tcp:" + address)
 		if err != nil {
 			return nil, err
 		}
-		ctx = session.ContextWithInbound(ctx, &session.Inbound{Tag: "xnet-dns"})
-		return core.Dial(ctx, r.instance, dest)
+		// 隔离 Xray 会话上下文，仅在建连阶段关联 dialCtx，避免单个 DNS 请求结束误杀连接池复用连接。
+		isolated, cancel := context.WithCancel(r.ctx)
+		stop := context.AfterFunc(dialCtx, cancel)
+		isolated = session.ContextWithInbound(isolated, &session.Inbound{Tag: "xnet-dns"})
+		conn, err := core.Dial(isolated, r.instance, dest)
+		stop()
+		if err != nil {
+			cancel()
+			return nil, err
+		}
+		return conn, nil
 	})
 	return r, nil
 }
@@ -225,23 +249,24 @@ func (r *mobileRuntime) resolve(parent context.Context, wire []byte, udp bool) (
 		reply.SetRcodeFormatError(&query)
 		return reply.Pack()
 	}
-	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
+	ctx, cancel := context.WithTimeout(parent, 6*time.Second)
 	stop := context.AfterFunc(r.ctx, cancel)
 	defer func() { stop(); cancel() }()
 	select {
 	case r.slots <- struct{}{}:
 		defer func() { <-r.slots }()
 	case <-ctx.Done():
+		mobileLogWarn("dns-slots", "移动端 DNS 并发槽位繁忙导致请求取消: %v", ctx.Err())
 		return r.dnsFailure(&query)
 	}
 	q := query.Question[0]
 	direct := r.domains != nil && r.domains.MatchAny(strings.TrimSuffix(strings.ToLower(q.Name), "."))
-	transport, url := r.proxy, mobileForeignResolver
+	transport, resolvers, routeKind := r.proxy, r.foreignResolvers, "proxy"
 	if direct {
-		transport, url = r.direct, mobileDomesticResolver
+		transport, resolvers, routeKind = r.direct, r.domesticResolvers, "direct"
 	}
 	// 除事务 ID 外保留查询内容，包含 EDNS 标志和选项。
-	key := url + string(wire[2:])
+	key := routeKind + ":" + string(wire[2:])
 	now := time.Now()
 	r.mu.RLock()
 	entry := r.cache[key]
@@ -257,9 +282,45 @@ func (r *mobileRuntime) resolve(parent context.Context, wire []byte, udp bool) (
 			}
 		}
 	} else {
-		data, err := exchangeDoH(ctx, transport, url, wire)
-		if err != nil || result.Unpack(data) != nil || !result.Response || len(result.Question) != 1 ||
-			!strings.EqualFold(q.Name, result.Question[0].Name) || q.Qtype != result.Question[0].Qtype || q.Qclass != result.Question[0].Qclass {
+		var data []byte
+		var lastErr error
+		resolved := false
+		for idx, resolverURL := range resolvers {
+			attemptTimeout := 3 * time.Second
+			if idx == len(resolvers)-1 {
+				attemptTimeout = 4 * time.Second
+			}
+			attemptCtx, attemptCancel := context.WithTimeout(ctx, attemptTimeout)
+			respData, err := exchangeDoH(attemptCtx, transport, resolverURL, wire)
+			attemptCancel()
+			if err != nil {
+				lastErr = err
+				mobileLogWarn("doh-fail-"+resolverURL, "DoH 上游失败(%s/%s): %v", routeKind, resolverURL, err)
+				if ctx.Err() != nil {
+					break
+				}
+				continue
+			}
+			var candidate dns.Msg
+			if unpackErr := candidate.Unpack(respData); unpackErr != nil || !candidate.Response || len(candidate.Question) != 1 ||
+				!strings.EqualFold(q.Name, candidate.Question[0].Name) || q.Qtype != candidate.Question[0].Qtype || q.Qclass != candidate.Question[0].Qclass {
+				lastErr = errors.New("DoH 返回了不匹配的 DNS 响应")
+				mobileLogWarn("doh-bad-"+resolverURL, "DoH 上游返回无效报文(%s/%s)", routeKind, resolverURL)
+				continue
+			}
+			// 若上游返回 SERVFAIL 且还有备用上游，优先尝试备用上游。
+			if candidate.Rcode == dns.RcodeServerFailure && idx+1 < len(resolvers) {
+				lastErr = errors.New("DoH 上游返回 SERVFAIL")
+				mobileLogWarn("doh-servfail-"+resolverURL, "DoH 上游返回 SERVFAIL，尝试备用(%s/%s)", routeKind, resolverURL)
+				continue
+			}
+			data = respData
+			result = candidate
+			resolved = true
+			break
+		}
+		if !resolved {
+			mobileLogWarn("doh-all-failed-"+routeKind, "所有 %s DoH 上游均失败，返回 SERVFAIL: %v", routeKind, lastErr)
 			return r.dnsFailure(&query)
 		}
 		if result.Rcode == dns.RcodeSuccess && !result.Truncated && len(result.Answer) > 0 && len(data) <= 4096 {
@@ -331,12 +392,16 @@ func (r *mobileRuntime) start() {
 					}
 					ok := r.probeUDP(tag)
 					r.mu.Lock()
+					_, wasAvailable := r.udp[tag]
 					if ok {
 						r.udp[tag] = time.Now().Add(2 * time.Minute)
 					} else {
 						delete(r.udp, tag)
 					}
 					r.mu.Unlock()
+					if ok != wasAvailable {
+						log.Infof("UDP/QUIC 节点探测状态变化: %s -> available=%v", tag, ok)
+					}
 				}
 				next = time.Now().Add(45 * time.Second)
 			}

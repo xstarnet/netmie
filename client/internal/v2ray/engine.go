@@ -129,7 +129,7 @@ func (e *Engine) Start(ctx context.Context) error {
 	}
 
 	e.status = StatusStarting
-	log.Infof("Starting V2Ray engine in %s mode...", e.getModeString())
+	log.Debugf("Starting V2Ray engine in %s mode...", e.getModeString())
 
 	// Create context
 	e.ctx, e.cancel = context.WithCancel(ctx)
@@ -145,9 +145,9 @@ func (e *Engine) Start(ctx context.Context) error {
 	if geoAvailable {
 		// Tell xray-core where to find geoip.dat and geosite.dat
 		os.Setenv("XRAY_LOCATION_ASSET", geoManager.GetDataDir())
-		log.Info("Geo data available, routing rules will use geoip/geosite")
+		log.Debug("Geo data available, routing rules will use geoip/geosite")
 	} else {
-		log.Info("Geo data not available, will start without geo routing rules")
+		log.Debug("Geo data not available, will start without geo routing rules")
 	}
 
 	// Load configuration
@@ -254,7 +254,7 @@ func (e *Engine) Start(ctx context.Context) error {
 	}
 
 	e.status = StatusRunning
-	log.Infof("V2Ray engine started successfully in %s mode", e.getModeString())
+	log.Debugf("V2Ray engine started successfully in %s mode", e.getModeString())
 
 	// After successful start, download geo data in background via the proxy
 	// Skip if proxyAll is set (geo data not needed) or geoDataDir is empty (e.g. iOS)
@@ -266,7 +266,7 @@ func (e *Engine) Start(ctx context.Context) error {
 }
 
 func (e *Engine) getModeString() string {
-	if e.mode == ModeTUN {
+	if e.mode == ModeTUN || e.mobileTunnel != nil {
 		return "TUN"
 	}
 	return "Proxy"
@@ -307,7 +307,7 @@ func (e *Engine) Stop() error {
 	}
 
 	e.status = StatusStopping
-	log.Info("Stopping V2Ray engine...")
+	log.Debug("Stopping V2Ray engine...")
 
 	var errs []error
 
@@ -342,7 +342,7 @@ func (e *Engine) Stop() error {
 	}
 
 	e.status = StatusStopped
-	log.Info("V2Ray engine stopped")
+	log.Debug("V2Ray engine stopped")
 
 	if len(errs) > 0 {
 		return fmt.Errorf("engine stop errors: %v", errs)

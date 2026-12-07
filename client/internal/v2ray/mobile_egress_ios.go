@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+	log "github.com/sirupsen/logrus"
 	"github.com/xtls/xray-core/transport/internet"
 	"golang.org/x/sys/unix"
 )
@@ -68,13 +69,17 @@ func (e *MobileEgress) Update(name string, ipv4, ipv6 bool, prefix string) {
 	e.mu.Lock()
 	nat64, _ := netip.ParsePrefix(prefix)
 	path := mobilePath{index, ipv4, ipv6, nat64}
-	if e.path != path {
+	changed := e.path != path
+	if changed {
 		e.path = path
 		e.generation.Add(1)
 		clear(e.dnsCache)
 		e.bootstrapTransport.CloseIdleConnections()
 	}
 	e.mu.Unlock()
+	if changed {
+		log.Debugf("物理出站路径更新: iface=%q index=%d ipv4=%v ipv6=%v nat64=%q", name, index, ipv4, ipv6, prefix)
+	}
 }
 
 func (e *MobileEgress) Generation() uint64 { return e.generation.Load() }
@@ -112,12 +117,23 @@ func (e *MobileEgress) bootstrapAddresses(host string) []netip.Addr {
 		if state.ipv6 {
 			values = append(values, "2400:3200::1", "2400:3200:baba::1")
 		}
+	case "doh.pub":
+		if state.ipv4 || state.nat64.IsValid() {
+			values = append(values, "1.12.12.12", "120.53.53.53")
+		}
 	case "cloudflare-dns.com":
 		if state.ipv4 || state.nat64.IsValid() {
 			values = append(values, "1.1.1.1", "1.0.0.1")
 		}
 		if state.ipv6 {
 			values = append(values, "2606:4700:4700::1111", "2606:4700:4700::1001")
+		}
+	case "dns.google":
+		if state.ipv4 || state.nat64.IsValid() {
+			values = append(values, "8.8.8.8", "8.8.4.4")
+		}
+		if state.ipv6 {
+			values = append(values, "2001:4860:4860::8888", "2001:4860:4860::8844")
 		}
 	}
 	addrs := make([]netip.Addr, 0, len(values))
@@ -173,6 +189,7 @@ func (e *MobileEgress) control(target netip.Addr, previous func(string, string, 
 		}
 		state := e.snapshot()
 		if state.index == 0 || (target.Is4() && !state.ipv4) || (target.Is6() && !state.ipv6) {
+			mobileLogWarn("egress-unavailable", "物理出站不可用: target=%s index=%d ipv4=%v ipv6=%v", target, state.index, state.ipv4, state.ipv6)
 			return errors.New("没有可用的物理出站接口")
 		}
 		var bindErr error
@@ -183,7 +200,11 @@ func (e *MobileEgress) control(target netip.Addr, previous func(string, string, 
 				bindErr = unix.SetsockoptInt(int(fd), unix.IPPROTO_IP, unix.IP_BOUND_IF, state.index)
 			}
 		})
-		return errors.Join(err, bindErr)
+		joined := errors.Join(err, bindErr)
+		if joined != nil {
+			mobileLogWarn("egress-bind-fail", "绑定物理接口失败(index=%d target=%s): %v", state.index, target, joined)
+		}
+		return joined
 	}
 }
 
@@ -261,14 +282,25 @@ func (e *MobileEgress) lookup(ctx context.Context, host string) ([]netip.Addr, e
 			if err != nil {
 				return
 			}
-			attempt, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
-			response, err := exchangeDoH(attempt, e.bootstrapTransport, "https://dns.alidns.com/dns-query", data)
-			cancel()
-			if err != nil {
-				response, err = exchangeDoH(ctx, e.bootstrapTransport, "https://cloudflare-dns.com/dns-query", data)
+			var response []byte
+			for _, bootstrapURL := range []string{
+				"https://dns.alidns.com/dns-query",
+				"https://doh.pub/dns-query",
+				"https://cloudflare-dns.com/dns-query",
+			} {
+				attempt, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+				response, err = exchangeDoH(attempt, e.bootstrapTransport, bootstrapURL, data)
+				cancel()
+				if err == nil {
+					break
+				}
+				if ctx.Err() != nil {
+					break
+				}
 			}
 			data = response
 			if err != nil {
+				mobileLogWarn("bootstrap-dns-fail", "物理网加密引导解析失败(%s): %v", host, err)
 				return
 			}
 			var msg dns.Msg

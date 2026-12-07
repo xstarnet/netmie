@@ -55,7 +55,7 @@ func BuildMobileRouting(raw []byte, proxyAll bool) ([]byte, error) {
 	// DoH travels through the selected proxy. No DNS geosite lists or ad rules
 	// are inherited from a subscription, and DNS poisoning cannot force CN routing.
 	config["dns"] = map[string]interface{}{
-		"tag": "xnet-dns", "servers": []string{"https://1.1.1.1/dns-query"},
+		"tag": "xnet-dns", "servers": []string{"https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"},
 	}
 	outbounds, _ := config["outbounds"].([]interface{})
 	filtered := make([]interface{}, 0, len(outbounds)+1)
@@ -125,23 +125,11 @@ func mobileProxyTarget(config, routing map[string]interface{}) (map[string]inter
 			}
 		}
 	}
-	blockedTag := "xnet-unavailable"
-	for _, item := range outbounds {
-		outbound, _ := item.(map[string]interface{})
-		if outbound["tag"] == blockedTag {
-			return nil, fmt.Errorf("subscription uses reserved outbound tag %s", blockedTag)
-		}
-	}
-	for _, selector := range selectors {
-		if strings.HasPrefix(blockedTag, selector) {
-			return nil, fmt.Errorf("proxy selector %q matches reserved outbound %s", selector, blockedTag)
-		}
-	}
-	config["outbounds"] = append(outbounds, map[string]interface{}{"tag": blockedTag, "protocol": "blackhole"})
+	// 冷启动尚未完成探活或全部探活短暂抖动时，回退到首个有效代理候选节点，既不回落直连也不落入黑洞。
 	routing["balancers"] = []interface{}{map[string]interface{}{
 		"tag": "xnet-auto", "selector": selectors,
 		"strategy":    map[string]interface{}{"type": "leastPing"},
-		"fallbackTag": blockedTag,
+		"fallbackTag": selectors[0],
 	}}
 	delete(config, "burstObservatory")
 	logConfig, _ := config["log"].(map[string]interface{})

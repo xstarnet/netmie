@@ -96,11 +96,13 @@ func (r *TCPReader) ReadMessage() (*buf.Buffer, error) {
 	if err != nil {
 		return nil, err
 	}
-	if size > buf.Size {
-		return nil, errors.New("message size too large: ", size)
+	if size == 0 {
+		return nil, errors.New("empty DNS TCP message")
 	}
-	b := buf.New()
+	// DNS over TCP 最大支持 65535 字节，按实际长度分配缓冲避免大响应失败。
+	b := buf.NewWithSize(int32(size))
 	if _, err := b.ReadFullFrom(r.reader, int32(size)); err != nil {
+		b.Release()
 		return nil, err
 	}
 	return b, nil
@@ -132,7 +134,12 @@ type TCPWriter struct {
 
 func (w *TCPWriter) WriteMessage(b *buf.Buffer) error {
 	if b.IsEmpty() {
+		b.Release()
 		return nil
+	}
+	if b.Len() > 65535 {
+		b.Release()
+		return errors.New("DNS TCP message exceeds 65535 bytes: ", b.Len())
 	}
 
 	mb := make(buf.MultiBuffer, 0, 2)

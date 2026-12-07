@@ -79,27 +79,23 @@ func TestMobileAutomaticFailover(t *testing.T) {
 		}
 		return route.GetOutboundTag()
 	}
-	// 探测完成前和全部失效时都不能落到默认出口或直连。
-	require.Equal(t, "xnet-unavailable", selected())
+	// 探测完成前和全部失效时回退到有效代理候选，不回落直连也不落入黑洞。
+	require.Equal(t, "proxy-0", selected())
 	require.NoError(t, instance.Start())
-	waitFor := func(tag string) {
+	waitFor := func(expectedRoute, expectedSelected string) {
 		require.Eventually(t, func() bool {
 			snapshot, err := view.NodeSnapshot()
 			if err != nil {
 				return false
 			}
-			expected := tag
-			if tag == "xnet-unavailable" {
-				expected = ""
-			}
-			return selected() == tag && snapshot.SelectedTag == expected && len(snapshot.Nodes) == 2
-		}, 5*time.Second, 25*time.Millisecond, "expected %s", tag)
+			return selected() == expectedRoute && snapshot.SelectedTag == expectedSelected && len(snapshot.Nodes) == 2
+		}, 5*time.Second, 25*time.Millisecond, "expected route=%s selected=%s", expectedRoute, expectedSelected)
 	}
-	waitFor("proxy-0")
+	waitFor("proxy-0", "proxy-0")
 	firstDown.Store(true)
-	waitFor("proxy-1")
+	waitFor("proxy-1", "proxy-1")
 	secondDown.Store(true)
-	waitFor("xnet-unavailable")
+	waitFor("proxy-0", "")
 	firstDown.Store(false)
-	waitFor("proxy-0")
+	waitFor("proxy-0", "proxy-0")
 }

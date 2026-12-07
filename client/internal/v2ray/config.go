@@ -19,26 +19,26 @@ type Config struct {
 }
 
 type Inbound struct {
-	Tag      string                 `json:"tag"`
-	Protocol string                 `json:"protocol"`
-	Port     int                    `json:"port,omitempty"`
-	Listen   string                 `json:"listen,omitempty"`
-	Settings json.RawMessage        `json:"settings,omitempty"`
+	Tag      string          `json:"tag"`
+	Protocol string          `json:"protocol"`
+	Port     int             `json:"port,omitempty"`
+	Listen   string          `json:"listen,omitempty"`
+	Settings json.RawMessage `json:"settings,omitempty"`
 }
 
 type Outbound struct {
-	Tag            string                 `json:"tag,omitempty"`
-	Protocol       string                 `json:"protocol"`
-	Settings       json.RawMessage        `json:"settings,omitempty"`
-	StreamSettings *StreamSettings        `json:"streamSettings,omitempty"`
+	Tag            string          `json:"tag,omitempty"`
+	Protocol       string          `json:"protocol"`
+	Settings       json.RawMessage `json:"settings,omitempty"`
+	StreamSettings *StreamSettings `json:"streamSettings,omitempty"`
 }
 
 type StreamSettings struct {
-	Network  string                 `json:"network,omitempty"`
-	Security string                 `json:"security,omitempty"`
-	TLS      json.RawMessage        `json:"tlsSettings,omitempty"`
-	TCP      json.RawMessage        `json:"tcpSettings,omitempty"`
-	WS       json.RawMessage        `json:"wsSettings,omitempty"`
+	Network  string          `json:"network,omitempty"`
+	Security string          `json:"security,omitempty"`
+	TLS      json.RawMessage `json:"tlsSettings,omitempty"`
+	TCP      json.RawMessage `json:"tcpSettings,omitempty"`
+	WS       json.RawMessage `json:"wsSettings,omitempty"`
 }
 
 type Routing struct {
@@ -90,7 +90,7 @@ func (cm *ConfigManager) Load() error {
 
 	cm.config = &config
 	cm.rawJSON = data
-	log.Infof("V2Ray config loaded from %s", cm.configPath)
+	log.Debugf("V2Ray config loaded from %s", cm.configPath)
 	return nil
 }
 
@@ -116,7 +116,7 @@ func (cm *ConfigManager) Save() error {
 		return fmt.Errorf("failed to write config file: %w", err)
 	}
 
-	log.Infof("V2Ray config saved to %s", cm.configPath)
+	log.Debugf("V2Ray config saved to %s", cm.configPath)
 	return nil
 }
 

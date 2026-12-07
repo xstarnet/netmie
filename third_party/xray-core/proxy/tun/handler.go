@@ -25,14 +25,21 @@ import (
 
 // Handler is managing object that tie together tun interface, ip stack and dispatch connections to the routing
 type mobileFDKey struct{}
+type mobileFatalKey struct{}
 
 // WithMobileFD 将系统拥有的描述符关联到本次内核启动。
 func WithMobileFD(ctx context.Context, fd int) context.Context {
 	return context.WithValue(ctx, mobileFDKey{}, fd)
 }
 
+// WithMobileFatalHandler 注册移动端 TUN 读包不可恢复异常的回调。
+func WithMobileFatalHandler(ctx context.Context, onFatal func(error)) context.Context {
+	return context.WithValue(ctx, mobileFatalKey{}, onFatal)
+}
+
 type Handler struct {
 	mobileFD        int
+	mobileFatal     func(error)
 	cancel          context.CancelFunc
 	ctx             context.Context
 	config          *Config
@@ -68,6 +75,7 @@ func (t *Handler) Init(ctx context.Context, pm policy.Manager, dispatcher routin
 	}
 
 	t.mobileFD, _ = ctx.Value(mobileFDKey{}).(int)
+	t.mobileFatal, _ = ctx.Value(mobileFatalKey{}).(func(error))
 	t.ctx, t.cancel = context.WithCancel(core.ToBackgroundDetachedContext(ctx))
 	t.policyManager = pm
 	t.dispatcher = dispatcher

@@ -43,7 +43,7 @@ func (xw *XrayWrapper) Start(ctx context.Context) error {
 		return fmt.Errorf("v2ray is already running")
 	}
 
-	log.Info("Starting v2ray-core...")
+	log.Debug("Starting v2ray-core...")
 
 	// 配置包含节点凭据，仅记录大小。
 	log.Debugf("V2Ray config size: %d bytes", len(xw.rawJSON))
@@ -55,7 +55,7 @@ func (xw *XrayWrapper) Start(ctx context.Context) error {
 		log.Errorf("core.LoadConfig failed: %v", err)
 		return fmt.Errorf("failed to load v2ray config: %w", err)
 	}
-	log.Info("v2ray config loaded successfully")
+	log.Debug("v2ray config loaded successfully")
 
 	// Create v2ray instance
 	xw.ctx, xw.cancel = context.WithCancel(ctx)
@@ -69,6 +69,9 @@ func (xw *XrayWrapper) Start(ctx context.Context) error {
 		}
 		stop = runtime.close
 		scope := tun.WithMobileFD(xw.ctx, xw.mobile.FD)
+		if xw.mobile.OnFatal != nil {
+			scope = tun.WithMobileFatalHandler(scope, xw.mobile.OnFatal)
+		}
 		scope = dnsout.WithWireResolver(scope, runtime.resolve)
 		scope = router.WithMobileUDPFilter(scope, runtime.udpAvailable)
 		instance, err = core.NewWithContext(scope, v2rayConfig)
@@ -88,7 +91,7 @@ func (xw *XrayWrapper) Start(ctx context.Context) error {
 		log.Errorf("core.New failed: %v", err)
 		return fmt.Errorf("failed to create v2ray instance: %w", err)
 	}
-	log.Info("v2ray instance created successfully")
+	log.Debug("v2ray instance created successfully")
 
 	// Start v2ray instance
 	if err := instance.Start(); err != nil {
@@ -106,7 +109,7 @@ func (xw *XrayWrapper) Start(ctx context.Context) error {
 		xw.startMobile()
 	}
 	xw.running = true
-	log.Info("v2ray-core started successfully")
+	log.Debug("v2ray-core started successfully")
 	return nil
 }
 
@@ -119,7 +122,7 @@ func (xw *XrayWrapper) Stop() error {
 		return fmt.Errorf("v2ray is not running")
 	}
 
-	log.Info("Stopping v2ray-core...")
+	log.Debug("Stopping v2ray-core...")
 
 	// Cancel context
 	if xw.cancel != nil {

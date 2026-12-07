@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"syscall"
+	"time"
 
+	xerrors "github.com/xtls/xray-core/common/errors"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
@@ -24,6 +27,8 @@ var _ stack.LinkEndpoint = (*LinkEndpoint)(nil)
 type LinkEndpoint struct {
 	deviceMTU        uint32
 	device           GVisorDevice
+	ctx              context.Context
+	onFatal          func(error)
 	dispatcherCancel context.CancelFunc
 	attachMu         sync.Mutex
 	done             chan struct{}
@@ -134,11 +139,22 @@ func (e *LinkEndpoint) WritePackets(packetBufferList stack.PacketBufferList) (in
 	return n, nil
 }
 
+func isTransientTunReadError(err error) bool {
+	return errors.Is(err, syscall.ENOBUFS) || errors.Is(err, syscall.ENOMEM)
+}
+
 func (e *LinkEndpoint) dispatchLoop(ctx context.Context, dispatcher stack.NetworkDispatcher) {
 	var networkProtocolNumber tcpip.NetworkProtocolNumber
 	var version byte
 	var packet *stack.PacketBuffer
 	var err error
+	var lastTransientLog time.Time
+	var transientCount int
+
+	logCtx := e.ctx
+	if logCtx == nil {
+		logCtx = context.Background()
+	}
 
 	for {
 		select {
@@ -151,8 +167,26 @@ func (e *LinkEndpoint) dispatchLoop(ctx context.Context, dispatcher stack.Networ
 				e.device.Wait()
 				continue
 			}
-			// stop dispatcher loop on any other interface failure
+			// 瞬态缓冲不足错误不应杀死读包线程，短暂退避后继续读取。
+			if isTransientTunReadError(err) {
+				transientCount++
+				now := time.Now()
+				if lastTransientLog.IsZero() || now.Sub(lastTransientLog) >= 15*time.Second {
+					xerrors.LogWarningInner(logCtx, err, "TUN 读包遇到瞬态错误，已忽略并重试次数=", transientCount)
+					lastTransientLog = now
+					transientCount = 0
+				}
+				time.Sleep(10 * time.Millisecond)
+				continue
+			}
+			// 非主动取消时的不可恢复读取错误，记录诊断日志并通知上层触发恢复。
 			if err != nil {
+				if ctx.Err() == nil {
+					xerrors.LogErrorInner(logCtx, err, "TUN 读包线程异常退出")
+					if e.onFatal != nil {
+						go e.onFatal(err)
+					}
+				}
 				return
 			}
 

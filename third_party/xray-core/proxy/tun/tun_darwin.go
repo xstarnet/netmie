@@ -45,9 +45,12 @@ type DarwinTun struct {
 	options   *Config
 	tunFd     int
 	mobileFD  bool
-	closeOnce sync.Once
-	closeErr  error
-	ownsFd    bool // true for macOS (we created the fd), false for iOS (fd from system)
+	closeOnce       sync.Once
+	closeErr        error
+	ownsFd          bool // true for macOS (we created the fd), false for iOS (fd from system)
+	writeErrLogMu   sync.Mutex
+	writeErrLogAt   time.Time
+	writeErrDropped int
 
 	// Genuinely blocks Wait() until tunFd is readable, instead of the
 	// previous procyield-only busy-spin (dispatchLoop in
@@ -323,9 +326,18 @@ func (t *DarwinTun) WritePacket(packet *stack.PacketBuffer) tcpip.Error {
 		_, err = t.tunFile.Write(b.Bytes())
 	}
 	if err != nil {
-		if errors.Is(err, unix.EAGAIN) {
+		if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.ENOBUFS) {
 			return &tcpip.ErrWouldBlock{}
 		}
+		t.writeErrLogMu.Lock()
+		t.writeErrDropped++
+		now := time.Now()
+		if t.writeErrLogAt.IsZero() || now.Sub(t.writeErrLogAt) >= 15*time.Second {
+			xerrors.LogWarningInner(context.Background(), err, "TUN 写包失败，累计次数=", t.writeErrDropped)
+			t.writeErrLogAt = now
+			t.writeErrDropped = 0
+		}
+		t.writeErrLogMu.Unlock()
 		return &tcpip.ErrAborted{}
 	}
 	return nil

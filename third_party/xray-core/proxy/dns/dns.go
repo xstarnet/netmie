@@ -209,24 +209,53 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 	}
 
 	if h.wireResolver != nil {
+		isUDP := srcNetwork == net.Network_UDP
+		idle := 15 * time.Second
+		if isUDP {
+			idle = 5 * time.Second
+		}
+		if h.timeout > 0 && h.timeout < idle {
+			idle = h.timeout
+		}
+		wireCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		timer := signal.CancelAfterInactivity(wireCtx, func() {
+			cancel()
+			common.Interrupt(link.Reader)
+		}, idle)
+		defer timer.SetTimeout(0)
+
 		for {
 			packet, err := reader.ReadMessage()
 			if err != nil {
-				if err == io.EOF {
+				if err == io.EOF || wireCtx.Err() != nil {
 					return nil
 				}
 				return err
 			}
-			response, err := h.wireResolver(ctx, packet.Bytes(), srcNetwork == net.Network_UDP)
+			timer.Update()
+			response, err := h.wireResolver(wireCtx, packet.Bytes(), isUDP)
 			packet.Release()
 			if err != nil {
 				return err
 			}
+			if len(response) == 0 {
+				return nil
+			}
+			if !isUDP && len(response) > 65535 {
+				return errors.New("DNS TCP response exceeds 65535 bytes")
+			}
 			reply := buf.NewWithSize(int32(len(response)))
 			_, _ = reply.Write(response)
 			if err := writer.WriteMessage(reply); err != nil {
+				reply.Release()
 				return err
 			}
+			// 单次 UDP DNS 请求响应后立即释放会话，避免占满移动端 UDP 会话表。
+			if isUDP {
+				return nil
+			}
+			timer.Update()
 		}
 	}
 

@@ -65,6 +65,10 @@ func (t *stackGVisor) Start() error {
 	if err != nil {
 		return err
 	}
+	if le, ok := linkEndpoint.(*LinkEndpoint); ok {
+		le.ctx = t.ctx
+		le.onFatal = t.handler.mobileFatal
+	}
 
 	ipStack, err := createStack(linkEndpoint, t.handler.mobileFD != 0)
 	if err != nil {
@@ -73,11 +77,14 @@ func (t *stackGVisor) Start() error {
 
 	maxPending := 65535
 	if t.handler.mobileFD != 0 {
-		maxPending = 128
+		maxPending = 256
 	}
 	var tcpSlots chan struct{}
+	var tcpDropLogMu sync.Mutex
+	var tcpDropLogAt time.Time
+	var tcpDropped int
 	if t.handler.mobileFD != 0 {
-		tcpSlots = make(chan struct{}, 128)
+		tcpSlots = make(chan struct{}, 512)
 	}
 	tcpForwarder := tcp.NewForwarder(ipStack, 0, maxPending, func(r *tcp.ForwarderRequest) {
 		t.workerMu.Lock()
@@ -91,6 +98,15 @@ func (t *stackGVisor) Start() error {
 			case tcpSlots <- struct{}{}:
 			default:
 				r.Complete(true)
+				tcpDropLogMu.Lock()
+				tcpDropped++
+				now := time.Now()
+				if tcpDropLogAt.IsZero() || now.Sub(tcpDropLogAt) >= 15*time.Second {
+					errors.LogWarning(t.ctx, "移动端 TUN TCP 并发槽位已满(512)，已拒绝 ", tcpDropped, " 条新连接")
+					tcpDropLogAt = now
+					tcpDropped = 0
+				}
+				tcpDropLogMu.Unlock()
 				return
 			}
 		}
@@ -104,10 +120,17 @@ func (t *stackGVisor) Start() error {
 			// Perform a TCP three-way handshake.
 			ep, err := r.CreateEndpoint(&wq)
 			if err != nil {
-				errors.LogError(t.ctx, err.String())
+				// 移动端连接竞速可能正常取消正在进行的握手。
+				if _, refused := err.(*tcpip.ErrConnectionRefused); refused && t.handler.mobileFD != 0 {
+					errors.LogInfo(t.ctx, err.String())
+				} else {
+					errors.LogError(t.ctx, err.String())
+				}
 				r.Complete(true)
 				return
 			}
+			// 握手完成接管 endpoint 后必须立即释放 forwarder 半连接槽位，避免长连接占满 maxPending。
+			r.Complete(false)
 
 			options := ep.SocketOptions()
 			options.SetKeepAlive(false)
@@ -122,14 +145,12 @@ func (t *stackGVisor) Start() error {
 
 			// close the socket
 			ep.Close()
-			// send connection complete upstream
-			r.Complete(false)
 		})
 	})
 	ipStack.SetTransportProtocolHandler(tcp.ProtocolNumber, tcpForwarder.HandlePacket)
 
 	// Use custom UDP packet handler, instead of strict gVisor forwarder, for FullCone NAT support
-	udpForwarder := newUdpConnectionHandler(t.handler.HandleConnection, t.writeRawUDPPacket, t.handler.mobileFD != 0)
+	udpForwarder := newUdpConnectionHandler(t.ctx, t.handler.HandleConnection, t.writeRawUDPPacket, t.handler.mobileFD != 0)
 	ipStack.SetTransportProtocolHandler(udp.ProtocolNumber, func(id stack.TransportEndpointID, pkt *stack.PacketBuffer) bool {
 		data := pkt.Data().AsRange().ToSlice()
 		// if len(data) == 0 {
@@ -294,7 +315,7 @@ func createStack(ep stack.LinkEndpoint, mobile bool) (*stack.Stack, error) {
 		Max:     tcpRXBufMaxSize,
 	}
 	if mobile {
-		tcpRXBufOpt.Default, tcpRXBufOpt.Max = 32<<10, 256<<10
+		tcpRXBufOpt.Default, tcpRXBufOpt.Max = 16<<10, 128<<10
 	}
 	err = gStack.SetTransportProtocolOption(tcp.ProtocolNumber, &tcpRXBufOpt)
 	if err != nil {
@@ -307,7 +328,7 @@ func createStack(ep stack.LinkEndpoint, mobile bool) (*stack.Stack, error) {
 		Max:     tcpTXBufMaxSize,
 	}
 	if mobile {
-		tcpTXBufOpt.Default, tcpTXBufOpt.Max = 32<<10, 256<<10
+		tcpTXBufOpt.Default, tcpTXBufOpt.Max = 16<<10, 128<<10
 	}
 	err = gStack.SetTransportProtocolOption(tcp.ProtocolNumber, &tcpTXBufOpt)
 	if err != nil {

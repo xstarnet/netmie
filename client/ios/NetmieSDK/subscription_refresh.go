@@ -53,7 +53,7 @@ func (c *Client) StartSubscriptionRefresh() {
 			}
 		}
 	}()
-	log.Info("订阅自动刷新已启动：正常间隔 60 秒，失败间隔 30 秒")
+	log.Debug("订阅自动刷新已启动：正常间隔 60 秒，失败间隔 30 秒")
 }
 
 func (c *Client) applySubscription(ctx context.Context, encrypted string) error {
@@ -76,7 +76,7 @@ func (c *Client) applySubscription(ctx context.Context, encrypted string) error 
 		return err
 	}
 	if oldIdentity == newIdentity && c.currentConnection == internal.ConnectionTypeV2Ray {
-		log.Info("订阅刷新成功：节点未变化，保持当前连接")
+		log.Debug("订阅刷新成功：节点未变化，保持当前连接")
 		return nil
 	}
 	validate := v2ray.ValidateMobileSubscription

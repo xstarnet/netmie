@@ -25,7 +25,6 @@ import (
 	"github.com/netbirdio/netbird/client/internal/profilemanager"
 	"github.com/netbirdio/netbird/client/internal/v2ray"
 	"github.com/netbirdio/netbird/client/system"
-	"github.com/netbirdio/netbird/formatter"
 	"github.com/netbirdio/netbird/route"
 	"github.com/netbirdio/netbird/shared/management/domain"
 )
@@ -60,7 +59,12 @@ type selectRoute struct {
 }
 
 func init() {
-	formatter.SetLogcatFormatter(log.StandardLogger())
+	log.SetFormatter(v2ray.MobileLogFormatter{})
+}
+
+// V2RayFatalListener 在移动端 TUN 读包线程遇到不可恢复异常时通知宿主 Extension。
+type V2RayFatalListener interface {
+	OnV2RayFatal(reason string)
 }
 
 // Client struct manage the life circle of background service
@@ -90,6 +94,7 @@ type Client struct {
 	v2rayGeoDataPath   string
 	v2rayTunnelFD      int
 	v2rayEgress        *v2ray.MobileEgress
+	v2rayFatalListener V2RayFatalListener
 	v2rayProxyAll      bool // true = all traffic via proxy, false = geo-based split routing
 
 	// Subscription cache (for node selection after FetchV2RaySubscription)
@@ -123,7 +128,7 @@ func (c *Client) SetConfigFromJSON(jsonStr string) error {
 		return err
 	}
 	c.preloadedConfig = cfg
-	log.Infof("SetConfigFromJSON: config loaded successfully from JSON")
+	log.Debugf("SetConfigFromJSON: config loaded successfully from JSON")
 	return nil
 }
 
@@ -601,7 +606,7 @@ func (c *Client) ConnectV2Ray(configPath string) error {
 	defer c.connectionMutex.Unlock()
 
 	if c.currentConnection == internal.ConnectionTypeV2Ray {
-		log.Info("V2Ray is already connected")
+		log.Debug("V2Ray is already connected")
 		return nil
 	}
 
@@ -626,7 +631,7 @@ func (c *Client) ConnectV2RayAuto() error {
 	}
 
 	if c.currentConnection == internal.ConnectionTypeV2Ray {
-		log.Info("V2Ray is already connected")
+		log.Debug("V2Ray is already connected")
 		return nil
 	}
 
@@ -655,7 +660,7 @@ func (c *Client) Disconnect() error {
 	case internal.ConnectionTypeV2Ray:
 		return c.disconnectV2RayInternal()
 	case internal.ConnectionTypeNone:
-		log.Info("No active connection to disconnect")
+		log.Debug("No active connection to disconnect")
 		return nil
 	default:
 		return fmt.Errorf("unknown connection type: %v", c.currentConnection)
@@ -715,7 +720,7 @@ func (c *Client) SetV2RayProxyAll(proxyAll bool) {
 	c.connectionMutex.Lock()
 	defer c.connectionMutex.Unlock()
 	c.v2rayProxyAll = proxyAll
-	log.Infof("V2Ray proxyAll set to %v", proxyAll)
+	log.Debugf("V2Ray proxyAll set to %v", proxyAll)
 }
 
 // SetV2RayTunnelFD 注册由 Network Extension 持有的系统描述符。
@@ -723,6 +728,13 @@ func (c *Client) SetV2RayTunnelFD(fd int32) {
 	c.connectionMutex.Lock()
 	defer c.connectionMutex.Unlock()
 	c.v2rayTunnelFD = int(fd)
+}
+
+// SetV2RayFatalListener 注册 TUN 不可恢复异常回调，防止隧道静默停摆。
+func (c *Client) SetV2RayFatalListener(listener V2RayFatalListener) {
+	c.connectionMutex.Lock()
+	defer c.connectionMutex.Unlock()
+	c.v2rayFatalListener = listener
 }
 
 // UpdateV2RayPhysicalPath 更新新建出站连接使用的物理接口。
@@ -753,7 +765,22 @@ func (c *Client) connectV2RayInternal() error {
 	c.v2rayEngine.SetLogFilePath(logPath)
 	if c.v2rayTunnelFD >= 3 {
 		c.v2rayEgress.Install()
-		c.v2rayEngine.SetMobileTunnel(&v2ray.MobileTunnel{FD: c.v2rayTunnelFD, ProxyAll: c.v2rayProxyAll, PhysicalDial: c.v2rayEgress.Dial, PathGeneration: c.v2rayEgress.Generation})
+		listener := c.v2rayFatalListener
+		var fatalOnce sync.Once
+		c.v2rayEngine.SetMobileTunnel(&v2ray.MobileTunnel{
+			FD:             c.v2rayTunnelFD,
+			ProxyAll:       c.v2rayProxyAll,
+			PhysicalDial:   c.v2rayEgress.Dial,
+			PathGeneration: c.v2rayEgress.Generation,
+			OnFatal: func(err error) {
+				fatalOnce.Do(func() {
+					log.Errorf("V2Ray TUN 发生不可恢复读包异常，触发上层恢复: %v", err)
+					if listener != nil {
+						listener.OnV2RayFatal(err.Error())
+					}
+				})
+			},
+		})
 	}
 
 	ctx := context.Background()
@@ -766,7 +793,7 @@ func (c *Client) connectV2RayInternal() error {
 	}
 
 	c.currentConnection = internal.ConnectionTypeV2Ray
-	log.Infof("V2Ray connected successfully (proxyAll=%v)", c.v2rayProxyAll)
+	log.Debugf("V2Ray connected successfully (proxyAll=%v)", c.v2rayProxyAll)
 	return nil
 }
 
@@ -789,6 +816,6 @@ func (c *Client) disconnectV2RayInternal() error {
 	}
 
 	c.currentConnection = internal.ConnectionTypeNone
-	log.Info("V2Ray disconnected")
+	log.Debug("V2Ray disconnected")
 	return stopErr
 }

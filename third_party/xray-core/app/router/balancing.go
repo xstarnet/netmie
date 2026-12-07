@@ -3,6 +3,7 @@ package router
 import (
 	"context"
 	sync "sync"
+	"time"
 
 	"github.com/xtls/xray-core/app/observatory"
 	"github.com/xtls/xray-core/common"
@@ -96,7 +97,22 @@ type Balancer struct {
 	ohm             outbound.Manager
 	fallbackTag     string
 
-	override override
+	override        override
+	fallbackLogMu   sync.Mutex
+	fallbackLogAt   time.Time
+	fallbackSkipped int
+}
+
+func (b *Balancer) logFallback(reason string) {
+	b.fallbackLogMu.Lock()
+	defer b.fallbackLogMu.Unlock()
+	b.fallbackSkipped++
+	now := time.Now()
+	if b.fallbackLogAt.IsZero() || now.Sub(b.fallbackLogAt) >= 30*time.Second {
+		errors.LogWarning(context.Background(), "均衡器回退至 [", b.fallbackTag, "]（", reason, "，累计 ", b.fallbackSkipped, " 次）")
+		b.fallbackLogAt = now
+		b.fallbackSkipped = 0
+	}
 }
 
 // PickOutbound picks the tag of a outbound
@@ -129,7 +145,7 @@ func (b *Balancer) PickOutbound() (string, error) {
 	}
 	if tag == "" {
 		if b.fallbackTag != "" {
-			errors.LogInfo(context.Background(), "fallback to [", b.fallbackTag, "], due to empty tag returned")
+			b.logFallback("探活尚未完成或全部节点暂未存活")
 			return b.fallbackTag, nil
 		}
 		// will use default handler
